@@ -259,25 +259,35 @@ impl Client {
     }
 
     pub fn dashboard(&self) -> Result<Dashboard, String> {
-        let mut fontes = Vec::new();
+        // Fontes separadas por assunto: uso (CPU, memória, rede) de um lado,
+        // armazenamento e hardware do outro. Misturar tudo fazia o objeto de
+        // memória, que também tem total e livre, virar disco no painel.
+        let mut uso = Vec::new();
         for rota in [
             "/v1/sys/utilization",
             "/v1/sys/hardware/usage",
             "/v1/sys/cpu",
             "/v1/sys/mem",
             "/v1/sys/net",
+        ] {
+            if let Ok(valor) = self.get_json(rota) {
+                uso.push(valor);
+            }
+        }
+        let mut hardware = Vec::new();
+        for rota in [
+            "/v1/sys/disk",
             "/v1/storage?system=true",
             "/v1/sys/hardware/info",
         ] {
             if let Ok(valor) = self.get_json(rota) {
-                fontes.push(valor);
+                hardware.push(valor);
             }
         }
-        if fontes.is_empty() {
+        if uso.is_empty() && hardware.is_empty() {
             return Err("O servidor não devolveu os dados do painel.".into());
         }
-        let junto = Value::Array(fontes);
-        Ok(parse_dashboard(&junto, &junto))
+        Ok(parse_dashboard(&Value::Array(uso), &Value::Array(hardware)))
     }
 
     pub fn roots(&self) -> Vec<Value> {
@@ -671,31 +681,70 @@ pub fn parse_dashboard(util: &Value, hardware: &Value) -> Dashboard {
     fn coletar_discos(valor: &Value, discos: &mut Vec<DiskInfo>) {
         match valor {
             Value::Object(mapa) => {
-                let total = mapa
-                    .get("size")
-                    .or_else(|| mapa.get("total"))
-                    .and_then(as_u64);
-                let livre = mapa
-                    .get("avail")
-                    .or_else(|| mapa.get("available"))
-                    .or_else(|| mapa.get("free"))
-                    .and_then(as_u64);
-                if let (Some(total), Some(livre)) = (total, livre) {
-                    if total > 1_000_000_000 {
-                        let nome = mapa
-                            .get("name")
-                            .or_else(|| mapa.get("label"))
-                            .or_else(|| mapa.get("mount_point"))
-                            .or_else(|| mapa.get("path"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("Disco")
-                            .to_string();
-                        if !discos.iter().any(|d| d.name == nome) {
-                            discos.push(DiskInfo {
-                                name: nome,
-                                used_bytes: Some(total.saturating_sub(livre)),
-                                total_bytes: Some(total),
-                            });
+                // Memória também tem total e livre, então total com livre não
+                // basta para ser disco. Disco de verdade tem ponto de
+                // montagem ou tamanho com nome, modelo ou aparelho, e nunca
+                // carrega campo de memória.
+                let eh_memoria = [
+                    "mem_total",
+                    "total_memory",
+                    "memory_total",
+                    "mem_used",
+                    "used_memory",
+                    "memory_used",
+                    "swap_total",
+                    "swap_used",
+                ]
+                .iter()
+                .any(|k| mapa.contains_key(*k));
+                let montagem = mapa
+                    .get("mount_point")
+                    .or_else(|| mapa.get("mountPoint"))
+                    .or_else(|| mapa.get("path"))
+                    .and_then(Value::as_str)
+                    .filter(|c| c.starts_with('/'));
+                let tamanho = mapa.get("size").and_then(as_u64);
+                let total =
+                    tamanho.or_else(|| montagem.and_then(|_| mapa.get("total").and_then(as_u64)));
+                let identidade = mapa
+                    .get("name")
+                    .or_else(|| mapa.get("label"))
+                    .or_else(|| mapa.get("model"))
+                    .or_else(|| mapa.get("device"))
+                    .and_then(Value::as_str);
+                // A rota de disco do sistema devolve o agregado sem nome:
+                // size, used, avail e health, que é o cartão Armazenamento
+                // da interface web.
+                let agregado = tamanho.is_some()
+                    && mapa.contains_key("health")
+                    && (mapa.contains_key("used") || mapa.contains_key("avail"));
+                let parece_disco = !eh_memoria
+                    && (montagem.is_some()
+                        || agregado
+                        || (tamanho.is_some() && identidade.is_some()));
+                if parece_disco {
+                    if let Some(total) = total.filter(|t| *t > 1_000_000_000) {
+                        let livre = mapa
+                            .get("avail")
+                            .or_else(|| mapa.get("available"))
+                            .or_else(|| mapa.get("free"))
+                            .and_then(as_u64);
+                        let usado = match livre {
+                            Some(l) => Some(total.saturating_sub(l)),
+                            None => mapa.get("used").and_then(as_u64).filter(|u| *u <= total),
+                        };
+                        if usado.is_some() {
+                            let nome = identidade.or(montagem).unwrap_or("Disco").to_string();
+                            if !discos
+                                .iter()
+                                .any(|d| d.name == nome && d.total_bytes == Some(total))
+                            {
+                                discos.push(DiskInfo {
+                                    name: nome,
+                                    used_bytes: usado,
+                                    total_bytes: Some(total),
+                                });
+                            }
                         }
                     }
                 }
@@ -714,12 +763,20 @@ pub fn parse_dashboard(util: &Value, hardware: &Value) -> Dashboard {
     coletar_discos(hardware, &mut dash.disks);
     if let Some(items) = find_key(hardware, "disks").and_then(Value::as_array) {
         for item in items {
-            dash.disks.push(DiskInfo {
-                name: find_string(item, &["name", "model", "path"])
-                    .unwrap_or_else(|| "Disco".into()),
-                used_bytes: find_number(item, &["used", "used_bytes"]).map(|n| n as u64),
-                total_bytes: find_number(item, &["total", "size", "total_bytes"]).map(|n| n as u64),
-            });
+            let nome =
+                find_string(item, &["name", "model", "path"]).unwrap_or_else(|| "Disco".into());
+            let total = find_number(item, &["total", "size", "total_bytes"]).map(|n| n as u64);
+            if !dash
+                .disks
+                .iter()
+                .any(|d| d.name == nome && d.total_bytes == total)
+            {
+                dash.disks.push(DiskInfo {
+                    name: nome,
+                    used_bytes: find_number(item, &["used", "used_bytes"]).map(|n| n as u64),
+                    total_bytes: total,
+                });
+            }
         }
     }
     dash
@@ -1351,6 +1408,42 @@ mod tests {
         assert_eq!(parse_dashboard(&rede, &rede).server_name, None);
         let rede2 = json!({"data": {"name": "wlan0"}});
         assert_eq!(parse_dashboard(&rede2, &rede2).server_name, None);
+    }
+
+    #[test]
+    fn memoria_nao_vira_disco_no_painel() {
+        // Memória e disco com valores bem diferentes: cada um no seu campo.
+        let uso = json!({"data": {"cpu": 23.5,
+            "mem": {"total": 8000000000u64, "used": 5100000000u64,
+                    "free": 2900000000u64, "avail": 2900000000u64},
+            "mem_used": 5100000000u64, "mem_total": 8000000000u64}});
+        let hardware = json!({"data": {
+            "memory": {"total": 8000000000u64, "free": 2900000000u64},
+            "storage": [{"name": "DiscoExemplo", "mount_point": "/media/DiscoExemplo",
+                         "size": 1000000000000u64, "avail": 600000000000u64}]}});
+        let dash = parse_dashboard(&uso, &hardware);
+        assert_eq!(dash.mem_used_bytes, Some(5_100_000_000));
+        assert_eq!(dash.mem_total_bytes, Some(8_000_000_000));
+        assert_eq!(dash.disks.len(), 1);
+        assert_eq!(dash.disks[0].name, "DiscoExemplo");
+        assert_eq!(dash.disks[0].used_bytes, Some(400_000_000_000));
+        assert_eq!(dash.disks[0].total_bytes, Some(1_000_000_000_000));
+        // Sem rota de armazenamento confiável, disco fica sem dados em vez
+        // de reusar o número da memória.
+        let agregado = parse_dashboard(
+            &uso,
+            &json!({"data": {"size": 2000000000000u64, "used": 1200000000000u64,
+                             "avail": 800000000000u64, "health": true}}),
+        );
+        assert_eq!(agregado.disks.len(), 1);
+        assert_eq!(agregado.disks[0].used_bytes, Some(1_200_000_000_000));
+        assert_eq!(agregado.disks[0].total_bytes, Some(2_000_000_000_000));
+        let sem_disco = parse_dashboard(
+            &uso,
+            &json!({"data": {
+            "memory": {"total": 8000000000u64, "free": 2900000000u64}}}),
+        );
+        assert!(sem_disco.disks.is_empty());
     }
 
     #[test]
