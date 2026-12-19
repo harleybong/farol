@@ -16,7 +16,7 @@ primeiro e caindo para o Tailscale sozinho. O RemoteID do app oficial
   JSON.
 - Windows: interface em Rust com egui, sem janela de console.
 
-## O que já faz, versão 0.2.12
+## O que já faz, versão 0.2.15
 
 - Conectar, painel com CPU, memória, temperatura e rede, apps com
   ligar, desligar, reiniciar e logs, arquivos com listar, baixar e
@@ -51,7 +51,7 @@ Android com Gradle, com NDK e cargo-ndk instalados:
 
 Sem Gradle, com SDK 34, JDK 17, NDK e os jars do Kotlin:
 
-    ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.12 3
+    ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.15 3
 
 O APK gerado aqui é assinado para depuração. Antes de qualquer
 release, trocar pela assinatura definitiva.
