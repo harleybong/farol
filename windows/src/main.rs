@@ -67,6 +67,11 @@ struct App {
     reconectar: bool,
     lembrar_senha: bool,
     confirmar_energia: Option<String>,
+    // Atualização achada na checagem: versão e endereço do
+    // instalador na release. Vazio quando não há versão nova.
+    atualizacao_versao: String,
+    atualizacao_url: String,
+    baixando_atualizacao: bool,
     aviso_tx: Sender<String>,
     aviso_rx: Receiver<String>,
     #[cfg(windows)]
@@ -148,6 +153,9 @@ impl App {
             reconectar: true,
             lembrar_senha: true,
             confirmar_energia: None,
+            atualizacao_versao: String::new(),
+            atualizacao_url: String::new(),
+            baixando_atualizacao: false,
             aviso_tx,
             aviso_rx,
             #[cfg(windows)]
@@ -511,19 +519,29 @@ impl App {
             } else if data.get("power").is_some() {
                 self.aviso = "Pedido enviado ao servidor.".into();
             } else if data.get("configured").is_some() {
-                self.aviso = data["message"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        if data["newer"] == true {
-                            format!(
-                                "Há uma versão nova: {}",
-                                data["latest"].as_str().unwrap_or("")
-                            )
-                        } else {
-                            "Você já está na versão mais nova.".into()
-                        }
-                    });
+                if let Some(mensagem) = data["message"].as_str() {
+                    self.aviso = mensagem.to_string();
+                } else if data["newer"] == true {
+                    let versao = data["latest"].as_str().unwrap_or("").to_string();
+                    let url = data["windows_url"].as_str().unwrap_or("").to_string();
+                    if url.is_empty() {
+                        self.atualizacao_versao.clear();
+                        self.atualizacao_url.clear();
+                        self.aviso = format!(
+                            "Há uma versão nova: {versao}, mas a release não traz instalador para baixar."
+                        );
+                    } else {
+                        self.atualizacao_versao = versao.clone();
+                        self.atualizacao_url = url;
+                        self.aviso = format!(
+                            "Há uma versão nova: {versao}. Use Baixar instalador nos Ajustes."
+                        );
+                    }
+                } else {
+                    self.atualizacao_versao.clear();
+                    self.atualizacao_url.clear();
+                    self.aviso = "Você já está na versão mais nova.".into();
+                }
             } else if data.get("filename").is_some() {
                 let caminho = self.caminho.clone();
                 self.comando(json!({"cmd": "files", "path": caminho}));
@@ -550,6 +568,61 @@ fn gb(bytes: Option<f64>) -> String {
         Some(b) => format!("{:.1} GB", b / 1_000_000_000.0).replace('.', ","),
         None => "sem dados".into(),
     }
+}
+
+// Baixa o instalador da release para a pasta Downloads e abre
+// ele para a pessoa confirmar. Nada é instalado em silêncio.
+fn baixar_e_abrir_instalador(url: String, tx: Sender<String>, ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let resultado = (|| -> Result<std::path::PathBuf, String> {
+            let nome = url
+                .rsplit('/')
+                .next()
+                .filter(|n| n.ends_with(".exe") && !n.contains(".."))
+                .unwrap_or("farol-instalador.exe")
+                .to_string();
+            let pasta = std::env::home_dir()
+                .map(|h| h.join("Downloads"))
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            std::fs::create_dir_all(&pasta)
+                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+            let destino = pasta.join(nome);
+            let resposta = ureq::get(&url)
+                .set("User-Agent", "farol")
+                .call()
+                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+            let mut leitor = resposta.into_reader();
+            let mut arquivo = std::fs::File::create(&destino)
+                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+            let baixados = std::io::copy(&mut leitor, &mut arquivo)
+                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+            if baixados == 0 {
+                return Err("Não deu para baixar o instalador: arquivo vazio.".into());
+            }
+            Ok(destino)
+        })();
+        let mensagem = match resultado {
+            Ok(destino) => {
+                #[cfg(windows)]
+                let abertura = std::process::Command::new(&destino).spawn();
+                #[cfg(not(windows))]
+                let abertura = std::process::Command::new("xdg-open").arg(&destino).spawn();
+                match abertura {
+                    Ok(_) => format!(
+                        "Instalador baixado para {} e aberto. Confirme a instalação na janela dele.",
+                        destino.display()
+                    ),
+                    Err(e) => format!(
+                        "Instalador baixado para {}, mas não abriu sozinho: {e}. Abra ele pela pasta Downloads.",
+                        destino.display()
+                    ),
+                }
+            }
+            Err(e) => e,
+        };
+        let _ = tx.send(mensagem);
+        ctx.request_repaint();
+    });
 }
 
 fn abrir_url(url: &str) {
@@ -741,6 +814,11 @@ impl eframe::App for App {
                 self.smb_mapeado = msg.split_whitespace().nth(1).map(str::to_string);
             } else if msg.contains("desmapeado") {
                 self.smb_mapeado = None;
+            }
+            if msg.starts_with("Instalador baixado")
+                || msg.starts_with("Não deu para baixar o instalador")
+            {
+                self.baixando_atualizacao = false;
             }
             self.smb_status = msg.clone();
             self.aviso = msg;
@@ -2067,6 +2145,38 @@ impl App {
                     self.comando(json!({"cmd": "logout"}));
                 }
             });
+            if !self.atualizacao_url.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Versão nova disponível: {}",
+                        self.atualizacao_versao
+                    ))
+                    .size(13.0)
+                    .color(pal.texto),
+                );
+                let rotulo = if self.baixando_atualizacao {
+                    "Baixando instalador..."
+                } else {
+                    "Baixar instalador"
+                };
+                if botao_principal(ui, rotulo) && !self.baixando_atualizacao {
+                    self.baixando_atualizacao = true;
+                    self.aviso = "Baixando o instalador...".into();
+                    baixar_e_abrir_instalador(
+                        self.atualizacao_url.clone(),
+                        self.aviso_tx.clone(),
+                        ui.ctx().clone(),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "O instalador baixa para a pasta Downloads e abre para você confirmar. Nada é instalado em silêncio.",
+                    )
+                    .size(12.0)
+                    .color(pal.suave),
+                );
+            }
             ui.label(
                 egui::RichText::new(format!(
                     "Versão {} (cliente independente para ZimaOS).",
