@@ -1,0 +1,1802 @@
+//! Interface Windows do cliente ZimaOS (cliente independente para ZimaOS), em Rust
+//! com egui, no desenho do Recomp Save Sync. Versão 0.1: login,
+//! painel, apps ligando e desligando e arquivos básicos. Bandeja,
+//! SMB e polimento ficam para a 0.2.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+use eframe::egui;
+use farol_core::Session;
+use serde_json::{json, Value};
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tela {
+    Conectar,
+    Painel,
+    Apps,
+    Arquivos,
+    Atalhos,
+    Ajustes,
+}
+
+struct App {
+    session: Arc<Session>,
+    tx: Sender<String>,
+    rx: Receiver<String>,
+    tela: Tela,
+    conectado: bool,
+    demo: bool,
+    escuro: bool,
+    ocupado: bool,
+    aviso: String,
+    local_addr: String,
+    tailscale_addr: String,
+    username: String,
+    password: String,
+    base: String,
+    dashboard: Option<Value>,
+    apps: Vec<Value>,
+    arquivos: Vec<Value>,
+    raizes: Vec<Value>,
+    icones: HashMap<String, egui::TextureHandle>,
+    icones_pendentes: HashSet<String>,
+    icone_tx: Sender<(String, Vec<u8>)>,
+    icone_rx: Receiver<(String, Vec<u8>)>,
+    caminho: String,
+    upload_path: String,
+    logs: String,
+    smb_share: String,
+    smb_letter: String,
+    smb_user: String,
+    smb_password: String,
+    smb_persistent: bool,
+    smb_status: String,
+    smb_mapeado: Option<String>,
+    smb_avancado: bool,
+    iniciar_com_windows: bool,
+    fechar_para_bandeja: bool,
+    reconectar: bool,
+    lembrar_senha: bool,
+    confirmar_energia: Option<String>,
+    aviso_tx: Sender<String>,
+    aviso_rx: Receiver<String>,
+    #[cfg(windows)]
+    tray: Option<tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    tray_abrir: Option<tray_icon::menu::MenuId>,
+    #[cfg(windows)]
+    tray_apps: Option<tray_icon::menu::MenuId>,
+    #[cfg(windows)]
+    tray_sair: Option<tray_icon::menu::MenuId>,
+    #[cfg(windows)]
+    tray_clicado: Arc<std::sync::atomic::AtomicBool>,
+    sair_de_verdade: bool,
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let (aviso_tx, aviso_rx) = channel();
+        let (icone_tx, icone_rx) = channel();
+        let mut app = App {
+            session: Arc::new(Session::new()),
+            tx,
+            rx,
+            tela: Tela::Conectar,
+            conectado: false,
+            demo: false,
+            escuro: false,
+            ocupado: false,
+            aviso: String::new(),
+            local_addr: String::new(),
+            tailscale_addr: String::new(),
+            username: String::new(),
+            password: String::new(),
+            base: String::new(),
+            dashboard: None,
+            apps: Vec::new(),
+            arquivos: Vec::new(),
+            raizes: Vec::new(),
+            icones: HashMap::new(),
+            icones_pendentes: HashSet::new(),
+            icone_tx,
+            icone_rx,
+            caminho: "/DATA".into(),
+            upload_path: String::new(),
+            logs: String::new(),
+            smb_share: "ZimaOS-HD".into(),
+            smb_letter: "Z".into(),
+            smb_user: String::new(),
+            smb_password: String::new(),
+            smb_persistent: true,
+            smb_status: String::new(),
+            smb_mapeado: None,
+            smb_avancado: false,
+            iniciar_com_windows: false,
+            fechar_para_bandeja: true,
+            reconectar: true,
+            lembrar_senha: true,
+            confirmar_energia: None,
+            aviso_tx,
+            aviso_rx,
+            #[cfg(windows)]
+            tray: None,
+            #[cfg(windows)]
+            tray_abrir: None,
+            #[cfg(windows)]
+            tray_apps: None,
+            #[cfg(windows)]
+            tray_sair: None,
+            #[cfg(windows)]
+            tray_clicado: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sair_de_verdade: false,
+        };
+        app.carregar_config();
+        if app.reconectar
+            && !app.password.is_empty()
+            && (!app.local_addr.is_empty() || !app.tailscale_addr.is_empty())
+            && !app.username.is_empty()
+        {
+            app.aviso = "Reconectando no último servidor...".into();
+            let cmd = json!({
+                "cmd": "login",
+                "local_addr": app.local_addr,
+                "tailscale_addr": app.tailscale_addr,
+                "username": app.username,
+                "password": app.password,
+            });
+            app.comando(cmd);
+        }
+        #[cfg(windows)]
+        app.criar_bandeja(ctx);
+        app
+    }
+
+    fn caminho_config() -> std::path::PathBuf {
+        #[cfg(windows)]
+        let base = std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        #[cfg(not(windows))]
+        let base = std::env::home_dir()
+            .map(|h| h.join(".config"))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        base.join("farol").join("config.json")
+    }
+
+    fn carregar_config(&mut self) {
+        let Ok(texto) = std::fs::read_to_string(Self::caminho_config()) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&texto) else {
+            return;
+        };
+        self.local_addr = v["local_addr"].as_str().unwrap_or("").into();
+        self.tailscale_addr = v["tailscale_addr"].as_str().unwrap_or("").into();
+        self.username = v["username"].as_str().unwrap_or("").into();
+        self.smb_share = v["smb_share"].as_str().unwrap_or("ZimaOS-HD").into();
+        self.smb_letter = v["smb_letter"].as_str().unwrap_or("Z").into();
+        self.smb_user = v["smb_user"].as_str().unwrap_or("").into();
+        self.escuro = v["escuro"].as_bool().unwrap_or(false);
+        self.iniciar_com_windows = v["iniciar_com_windows"].as_bool().unwrap_or(false);
+        self.fechar_para_bandeja = v["fechar_para_bandeja"].as_bool().unwrap_or(true);
+        self.reconectar = v["reconectar"].as_bool().unwrap_or(true);
+        #[cfg(windows)]
+        if self.lembrar_senha {
+            if let Ok(entry) = keyring::Entry::new("farol", &self.username) {
+                if let Ok(senha) = entry.get_password() {
+                    self.password = senha;
+                }
+            }
+        }
+    }
+
+    fn salvar_config(&self) {
+        let v = json!({
+            "local_addr": self.local_addr,
+            "tailscale_addr": self.tailscale_addr,
+            "username": self.username,
+            "smb_share": self.smb_share,
+            "smb_letter": self.smb_letter,
+            "smb_user": self.smb_user,
+            "escuro": self.escuro,
+            "iniciar_com_windows": self.iniciar_com_windows,
+            "fechar_para_bandeja": self.fechar_para_bandeja,
+            "reconectar": self.reconectar,
+        });
+        let caminho = Self::caminho_config();
+        if let Some(pasta) = caminho.parent() {
+            let _ = std::fs::create_dir_all(pasta);
+        }
+        let _ = std::fs::write(caminho, v.to_string());
+    }
+
+    #[cfg(windows)]
+    fn criar_bandeja(&mut self, ctx: &egui::Context) {
+        use tray_icon::menu::{Menu, MenuItem};
+        let menu = Menu::new();
+        let abrir = MenuItem::new("Abrir", true, None);
+        let apps = MenuItem::new("Apps", true, None);
+        let sair = MenuItem::new("Sair", true, None);
+        let _ = menu.append(&abrir);
+        let _ = menu.append(&apps);
+        let _ = menu.append(&sair);
+        self.tray_abrir = Some(abrir.id().clone());
+        self.tray_apps = Some(apps.id().clone());
+        self.tray_sair = Some(sair.id().clone());
+        let mut rgba = Vec::with_capacity(32 * 32 * 4);
+        for _ in 0..32 * 32 {
+            rgba.extend_from_slice(&[11, 126, 164, 255]);
+        }
+        // Com a janela escondida o egui para de redesenhar e os
+        // eventos da bandeja ficavam parados na fila. Os handlers
+        // acordam o loop a cada clique, igual ao padrão do Recomp.
+        let ctx_menu = ctx.clone();
+        tray_icon::menu::MenuEvent::set_event_handler(Some(move |_evento| {
+            ctx_menu.request_repaint();
+        }));
+        let ctx_icone = ctx.clone();
+        let clicado = Arc::clone(&self.tray_clicado);
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |evento| {
+            if matches!(
+                evento,
+                tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                } | tray_icon::TrayIconEvent::DoubleClick { .. }
+            ) {
+                clicado.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            ctx_icone.request_repaint();
+        }));
+        if let Ok(icon) = tray_icon::Icon::from_rgba(rgba, 32, 32) {
+            self.tray = tray_icon::TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_tooltip("Farol")
+                .with_icon(icon)
+                .build()
+                .ok();
+        }
+    }
+
+    fn tarefa_smb(&mut self, acao: &str) {
+        let unc = farol_core::smb_unc(
+            if self.demo {
+                "http://192.168.1.10"
+            } else {
+                &self.base
+            },
+            &self.smb_share,
+        );
+        let Some(unc) = unc else {
+            self.aviso = "Informe o nome do compartilhamento.".into();
+            return;
+        };
+        let Some(letra) = farol_core::valid_drive_letter(&self.smb_letter) else {
+            self.aviso = "Escolha uma letra de disco de D a Z.".into();
+            return;
+        };
+        let usuario = if self.smb_user.is_empty() {
+            self.username.clone()
+        } else {
+            self.smb_user.clone()
+        };
+        let senha = self.smb_password.clone();
+        let persistente = self.smb_persistent;
+        let acao = acao.to_string();
+        let tx = self.aviso_tx.clone();
+        std::thread::spawn(move || {
+            let resultado = executar_smb(&acao, &letra, &unc, &usuario, &senha, persistente);
+            let _ = tx.send(resultado);
+        });
+    }
+
+    fn tarefa_smb_facil(&mut self) {
+        // Letra livre sozinha, de Z para D.
+        let letra = ('D'..='Z')
+            .rev()
+            .find(|c| !std::path::Path::new(&format!("{c}:\\")).exists())
+            .unwrap_or('Z');
+        self.smb_letter = letra.to_string();
+        // Compartilhamento do disco selecionado, ou o padrão.
+        if let Some(nome) = self.caminho.strip_prefix("/media/") {
+            let nome = nome.split('/').next().unwrap_or("").trim();
+            if !nome.is_empty() {
+                self.smb_share = nome.to_string();
+            }
+        }
+        if self.smb_share.trim().is_empty() {
+            self.smb_share = "ZimaOS-HD".into();
+        }
+        // Reaproveita usuário e senha da conexão.
+        if self.smb_user.is_empty() {
+            self.smb_user = self.username.clone();
+        }
+        if self.smb_password.is_empty() {
+            self.smb_password = self.password.clone();
+        }
+        self.salvar_config();
+        self.smb_status = format!(
+            "Mapeando {} como {letra}: e abrindo no Explorer...",
+            self.smb_share
+        );
+        self.tarefa_smb("mapear_e_abrir");
+    }
+
+    fn comando(&mut self, cmd: Value) {
+        if self.ocupado {
+            return;
+        }
+        self.ocupado = true;
+        self.aviso.clear();
+        let session = Arc::clone(&self.session);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let resp = session.handle_command(&cmd.to_string());
+            let _ = tx.send(resp);
+        });
+    }
+
+    fn atualizar_tudo(&mut self) {
+        self.comando(json!({"cmd": "dashboard"}));
+    }
+
+    fn receber(&mut self) {
+        while let Ok(raw) = self.rx.try_recv() {
+            self.ocupado = false;
+            let resp: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            if resp["ok"] != true {
+                self.aviso = resp["error"]
+                    .as_str()
+                    .unwrap_or("Algo deu errado.")
+                    .to_string();
+                continue;
+            }
+            let data = &resp["data"];
+            if let Some(base) = data["base"].as_str() {
+                self.base = base.to_string();
+                self.conectado = true;
+                self.demo = false;
+                self.tela = Tela::Painel;
+                self.atualizar_tudo();
+            } else if data["demo"] == true && self.tela == Tela::Conectar {
+                self.conectado = true;
+                self.demo = true;
+                self.base = "exemplo".into();
+                self.tela = Tela::Painel;
+                self.atualizar_tudo();
+            } else if data.get("cpu_percent").is_some() || data.get("disks").is_some() {
+                self.dashboard = Some(data.clone());
+                self.comando(json!({"cmd": "apps"}));
+            } else if let Some(items) = data["items"].as_array() {
+                match data["kind"].as_str() {
+                    Some("roots") => self.raizes = items.clone(),
+                    Some("files") => self.arquivos = items.clone(),
+                    Some("apps") => self.apps = items.clone(),
+                    _ if self.tela == Tela::Arquivos => self.arquivos = items.clone(),
+                    _ => self.apps = items.clone(),
+                }
+            } else if let Some(encoded) = data["base64"].as_str() {
+                let nome = data["filename"].as_str().unwrap_or("arquivo");
+                match farol_core::base64_decode(encoded) {
+                    Ok(bytes) => {
+                        let destino = std::env::home_dir()
+                            .map(|h| h.join("Downloads").join(nome))
+                            .unwrap_or_else(|| std::path::PathBuf::from(nome));
+                        match std::fs::write(&destino, bytes) {
+                            Ok(()) => self.aviso = format!("Baixado para {}", destino.display()),
+                            Err(e) => self.aviso = format!("Não deu para salvar: {e}"),
+                        }
+                    }
+                    Err(e) => self.aviso = e,
+                }
+            } else if let Some(logs) = data["logs"].as_str() {
+                self.logs = logs.to_string();
+            } else if data.get("items").is_some()
+                && data["items"]
+                    .as_array()
+                    .map(|a| !a.is_empty() && a.iter().all(|v| v.is_string()))
+                    .unwrap_or(false)
+            {
+                let achados: Vec<String> = data["items"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(primeiro) = achados.first() {
+                    self.local_addr = primeiro.clone();
+                    self.aviso = format!("Servidor encontrado em {primeiro}.");
+                } else {
+                    self.aviso = "Nenhum servidor encontrado nesta faixa de rede.".into();
+                }
+            } else if data.get("power").is_some() {
+                self.aviso = "Pedido enviado ao servidor.".into();
+            } else if data.get("configured").is_some() {
+                self.aviso = data["message"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if data["newer"] == true {
+                            format!(
+                                "Há uma versão nova: {}",
+                                data["latest"].as_str().unwrap_or("")
+                            )
+                        } else {
+                            "Você já está na versão mais nova.".into()
+                        }
+                    });
+            } else if data.get("filename").is_some() {
+                let caminho = self.caminho.clone();
+                self.comando(json!({"cmd": "files", "path": caminho}));
+            } else if data.get("action").is_some() {
+                self.comando(json!({"cmd": "apps"}));
+            } else if data["logged_out"] == true {
+                self.conectado = false;
+                self.demo = false;
+                self.tela = Tela::Conectar;
+                self.dashboard = None;
+                self.apps.clear();
+                self.arquivos.clear();
+            }
+        }
+    }
+}
+
+fn texto_numero(v: &Value, chave: &str) -> Option<f64> {
+    v.get(chave).and_then(Value::as_f64)
+}
+
+fn gb(bytes: Option<f64>) -> String {
+    match bytes {
+        Some(b) => format!("{:.1} GB", b / 1_000_000_000.0).replace('.', ","),
+        None => "sem dados".into(),
+    }
+}
+
+fn abrir_url(url: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.receber();
+        while let Ok((url, bytes)) = self.icone_rx.try_recv() {
+            self.icones_pendentes.remove(&url);
+            if let Ok(imagem) = image::load_from_memory(&bytes) {
+                let rgba = imagem.to_rgba8();
+                let tamanho = [rgba.width() as usize, rgba.height() as usize];
+                let textura = ctx.load_texture(
+                    url.clone(),
+                    egui::ColorImage::from_rgba_unmultiplied(tamanho, rgba.as_raw()),
+                    egui::TextureOptions::LINEAR,
+                );
+                self.icones.insert(url, textura);
+            }
+        }
+        while let Ok(msg) = self.aviso_rx.try_recv() {
+            if msg.contains("mapeado para") {
+                self.smb_mapeado = msg.split_whitespace().nth(1).map(str::to_string);
+            } else if msg.contains("desmapeado") {
+                self.smb_mapeado = None;
+            }
+            self.smb_status = msg.clone();
+            self.aviso = msg;
+        }
+        #[cfg(windows)]
+        {
+            while let Ok(evento) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+                if Some(&evento.id) == self.tray_abrir.as_ref() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                } else if Some(&evento.id) == self.tray_apps.as_ref() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    if self.conectado {
+                        self.tela = Tela::Apps;
+                        self.comando(json!({"cmd": "apps"}));
+                    }
+                } else if Some(&evento.id) == self.tray_sair.as_ref() {
+                    self.sair_de_verdade = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            if self
+                .tray_clicado
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            if self.fechar_para_bandeja
+                && !self.sair_de_verdade
+                && ctx.input(|i| i.viewport().close_requested())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+        let soltos: Vec<std::path::PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if self.conectado && !soltos.is_empty() {
+            for caminho in soltos {
+                if let Ok(bytes) = std::fs::read(&caminho) {
+                    let nome = caminho
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "arquivo".into());
+                    let dir = self.caminho.clone();
+                    self.tela = Tela::Arquivos;
+                    self.comando(json!({"cmd": "upload", "dir": dir,
+                        "filename": nome,
+                        "base64": farol_core::base64_encode(&bytes)}));
+                }
+            }
+        }
+        if self.ocupado {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        } else {
+            // Rede de segurança da bandeja: mesmo escondida, a
+            // janela acorda de tempos em tempos para ler o menu.
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        ctx.set_visuals(visuals_farol(self.escuro));
+        ctx.style_mut(|estilo| {
+            estilo.spacing.item_spacing = egui::vec2(10.0, 10.0);
+            estilo.spacing.button_padding = egui::vec2(12.0, 8.0);
+            estilo
+                .text_styles
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+            estilo
+                .text_styles
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+            estilo
+                .text_styles
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.0));
+        });
+
+        if self.conectado {
+            egui::SidePanel::left("menu")
+                .resizable(false)
+                .default_width(170.0)
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .fill(if self.escuro {
+                            egui::Color32::from_rgb(24, 38, 50)
+                        } else {
+                            egui::Color32::WHITE
+                        })
+                        .inner_margin(egui::Margin::symmetric(10, 14)),
+                )
+                .show(ctx, |ui| {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let (ret, _) =
+                            ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(ret, 9.0, egui::Color32::from_rgb(11, 126, 164));
+                        ui.painter().text(
+                            ret.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "F",
+                            egui::FontId::proportional(19.0),
+                            egui::Color32::WHITE,
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Farol").strong().size(17.0));
+                            ui.label(
+                                egui::RichText::new(if self.demo {
+                                    "dados de exemplo"
+                                } else {
+                                    "conectado"
+                                })
+                                .size(12.0),
+                            );
+                        });
+                    });
+                    ui.add_space(14.0);
+                    for (tela, rotulo) in [
+                        (Tela::Painel, "Painel"),
+                        (Tela::Apps, "Apps"),
+                        (Tela::Arquivos, "Arquivos"),
+                        (Tela::Atalhos, "Atalhos"),
+                        (Tela::Ajustes, "Ajustes"),
+                    ] {
+                        let ativo = self.tela == tela;
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 38.0],
+                                egui::Button::new(
+                                    egui::RichText::new(rotulo).size(14.0).strong().color(
+                                        if ativo {
+                                            egui::Color32::from_rgb(11, 126, 164)
+                                        } else if self.escuro {
+                                            egui::Color32::from_rgb(157, 180, 194)
+                                        } else {
+                                            egui::Color32::from_rgb(93, 113, 128)
+                                        },
+                                    ),
+                                )
+                                .fill(if ativo {
+                                    egui::Color32::from_rgb(11, 126, 164).gamma_multiply(0.13)
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                })
+                                .corner_radius(11),
+                            )
+                            .clicked()
+                        {
+                            self.tela = tela;
+                            match tela {
+                                Tela::Painel => self.atualizar_tudo(),
+                                Tela::Apps => self.comando(json!({"cmd": "apps"})),
+                                Tela::Arquivos => {
+                                    let caminho = self.caminho.clone();
+                                    self.comando(json!({"cmd": "files", "path": caminho}))
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        ui.label(if self.demo {
+                            "Dados de exemplo".to_string()
+                        } else {
+                            self.base.clone()
+                        });
+                    });
+                });
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(18)))
+            .show(ctx, |ui| {
+                if !self.aviso.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(200, 60, 60), &self.aviso);
+                    ui.add_space(6.0);
+                }
+                if self.ocupado {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Falando com o servidor...");
+                    });
+                }
+                match self.tela {
+                    Tela::Conectar => self.tela_conectar(ui),
+                    Tela::Painel => self.tela_painel(ui),
+                    Tela::Apps => self.tela_apps(ui),
+                    Tela::Arquivos => self.tela_arquivos(ui),
+                    Tela::Atalhos => self.tela_atalhos(ui),
+                    Tela::Ajustes => self.tela_ajustes(ui),
+                }
+            });
+    }
+}
+
+impl App {
+    fn paleta(&self) -> Paleta {
+        paleta_de(self.escuro)
+    }
+
+    fn titulo(&self, ui: &mut egui::Ui, titulo: &str, subtitulo: &str) {
+        let pal = self.paleta();
+        ui.label(
+            egui::RichText::new(titulo)
+                .size(21.0)
+                .strong()
+                .color(pal.texto),
+        );
+        if !subtitulo.is_empty() {
+            ui.label(egui::RichText::new(subtitulo).size(12.5).color(pal.suave));
+        }
+        ui.add_space(12.0);
+    }
+
+    fn medidor(&self, ui: &mut egui::Ui, rotulo: &str, valor: String, fracao: Option<f32>) {
+        let pal = self.paleta();
+        cartao(paleta_de(self.escuro), ui, |ui| {
+            ui.set_min_width(220.0);
+            ui.label(
+                egui::RichText::new(rotulo.to_uppercase())
+                    .size(11.0)
+                    .color(pal.suave),
+            );
+            ui.label(
+                egui::RichText::new(valor)
+                    .size(24.0)
+                    .strong()
+                    .color(pal.texto),
+            );
+            if let Some(f) = fracao {
+                let (ret, _) = ui.allocate_exact_size(egui::vec2(220.0, 7.0), egui::Sense::hover());
+                ui.painter().rect_filled(ret, 99.0, pal.trilha);
+                let mut cheio = ret;
+                cheio.set_width(ret.width() * f.clamp(0.0, 1.0));
+                ui.painter()
+                    .rect_filled(cheio, 99.0, egui::Color32::from_rgb(11, 126, 164));
+            }
+        });
+    }
+
+    fn tela_conectar(&mut self, ui: &mut egui::Ui) {
+        self.titulo(
+            ui,
+            "Conectar ao servidor",
+            "Em casa pela rede local, fora de casa pelo Tailscale. O app tenta o endereço local primeiro e cai para o Tailscale sozinho.",
+        );
+        let mut entrar = false;
+        let mut procurar = false;
+        let mut exemplo = false;
+        cartao(paleta_de(self.escuro), ui, |ui| {
+            campo(
+                paleta_de(self.escuro),
+                ui,
+                "Endereço na rede local",
+                &mut self.local_addr,
+                false,
+            );
+            campo(
+                paleta_de(self.escuro),
+                ui,
+                "Endereço no Tailscale",
+                &mut self.tailscale_addr,
+                false,
+            );
+            campo(
+                paleta_de(self.escuro),
+                ui,
+                "Usuário",
+                &mut self.username,
+                false,
+            );
+            campo(
+                paleta_de(self.escuro),
+                ui,
+                "Senha",
+                &mut self.password,
+                true,
+            );
+            ui.checkbox(
+                &mut self.lembrar_senha,
+                "Guardar a senha no cofre do Windows",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                entrar = botao_principal(ui, "Entrar");
+                procurar = botao_vazado(paleta_de(self.escuro), ui, "Procurar na rede local");
+                exemplo = botao_vazado(paleta_de(self.escuro), ui, "Ver com dados de exemplo");
+            });
+        });
+        if entrar {
+            let cmd = json!({
+                "cmd": "login",
+                "local_addr": self.local_addr,
+                "tailscale_addr": self.tailscale_addr,
+                "username": self.username,
+                "password": self.password,
+            });
+            self.salvar_config();
+            #[cfg(windows)]
+            if self.lembrar_senha {
+                if let Ok(entry) = keyring::Entry::new("farol", &self.username) {
+                    let _ = entry.set_password(&self.password);
+                }
+            }
+            self.comando(cmd);
+        }
+        if procurar {
+            let hint = if self.local_addr.is_empty() {
+                "192.168.1.1".to_string()
+            } else {
+                self.local_addr.clone()
+            };
+            self.aviso = "Procurando o servidor na rede local...".into();
+            self.comando(json!({"cmd": "discover", "hint": hint}));
+        }
+        if exemplo {
+            self.comando(json!({"cmd": "demo"}));
+        }
+    }
+
+    fn tela_painel(&mut self, ui: &mut egui::Ui) {
+        self.titulo(
+            ui,
+            "Painel",
+            if self.demo {
+                "Dados de exemplo, nenhum servidor conectado."
+            } else {
+                "Seu servidor agora."
+            },
+        );
+        let Some(dash) = self.dashboard.clone() else {
+            ui.label("Carregando...");
+            return;
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let cpu = texto_numero(&dash, "cpu_percent");
+                self.medidor(
+                    ui,
+                    "CPU",
+                    cpu.map(|c| format!("{c:.0}%"))
+                        .unwrap_or_else(|| "sem dados".into()),
+                    cpu.map(|c| (c / 100.0) as f32),
+                );
+                let usado = texto_numero(&dash, "mem_used_bytes");
+                let total = texto_numero(&dash, "mem_total_bytes");
+                self.medidor(
+                    ui,
+                    "Memória",
+                    format!("{} de {}", gb(usado), gb(total)),
+                    match (usado, total) {
+                        (Some(u), Some(t)) if t > 0.0 => Some((u / t) as f32),
+                        _ => None,
+                    },
+                );
+                self.medidor(
+                    ui,
+                    "Temperatura",
+                    texto_numero(&dash, "temp_celsius")
+                        .map(|t| format!("{t:.0} °C"))
+                        .unwrap_or_else(|| "sem dados".into()),
+                    None,
+                );
+                let down = texto_numero(&dash, "net_down_bps").unwrap_or(0.0) / 1_000_000.0;
+                let up = texto_numero(&dash, "net_up_bps").unwrap_or(0.0) / 1_000_000.0;
+                self.medidor(
+                    ui,
+                    "Rede agora, download / upload",
+                    format!("{down:.0} / {up:.0} Mb/s"),
+                    None,
+                );
+            });
+            if let Some(disks) = dash["disks"].as_array() {
+                if !disks.is_empty() {
+                    ui.add_space(12.0);
+                    let pal = self.paleta();
+                    cartao(paleta_de(self.escuro), ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Discos")
+                                .strong()
+                                .size(15.0)
+                                .color(pal.texto),
+                        );
+                        for disk in disks {
+                            let usado = texto_numero(disk, "used_bytes");
+                            let total = texto_numero(disk, "total_bytes");
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(disk["name"].as_str().unwrap_or("Disco"))
+                                        .strong()
+                                        .color(pal.texto),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{} de {}", gb(usado), gb(total)))
+                                        .color(pal.suave),
+                                );
+                            });
+                            if let (Some(u), Some(t)) = (usado, total) {
+                                if t > 0.0 {
+                                    let (ret, _) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(ret, 99.0, pal.trilha);
+                                    let mut cheio = ret;
+                                    cheio.set_width(ret.width() * (u / t) as f32);
+                                    ui.painter().rect_filled(
+                                        cheio,
+                                        99.0,
+                                        egui::Color32::from_rgb(10, 160, 110),
+                                    );
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                }
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if botao_principal(ui, "Atualizar") {
+                    self.atualizar_tudo();
+                }
+                if botao_vazado(paleta_de(self.escuro), ui, "Reiniciar servidor") {
+                    self.confirmar_energia = Some("restart".into());
+                }
+                if botao_vazado(paleta_de(self.escuro), ui, "Desligar servidor") {
+                    self.confirmar_energia = Some("shutdown".into());
+                }
+            });
+            if let Some(acao) = self.confirmar_energia.clone() {
+                ui.add_space(8.0);
+                ui.label(if acao == "restart" {
+                    "Reiniciar o servidor agora? Os apps param por alguns minutos."
+                } else {
+                    "Desligar o servidor agora? Ele só volta ligando no aparelho."
+                });
+                ui.horizontal(|ui| {
+                    if botao_principal(ui, "Confirmar") {
+                        self.confirmar_energia = None;
+                        self.comando(json!({"cmd": "power", "action": acao}));
+                    }
+                    if botao_vazado(paleta_de(self.escuro), ui, "Cancelar") {
+                        self.confirmar_energia = None;
+                    }
+                });
+            }
+        });
+    }
+
+    fn icone_app(&mut self, ui: &mut egui::Ui, app: &Value, titulo: &str) {
+        if let Some(url) = app["icon_url"].as_str() {
+            if let Some(textura) = self.icones.get(url) {
+                ui.add(
+                    egui::Image::new(textura)
+                        .fit_to_exact_size(egui::vec2(40.0, 40.0))
+                        .corner_radius(12),
+                );
+                return;
+            }
+            if self.icones_pendentes.insert(url.to_string()) {
+                let url = url.to_string();
+                let tx = self.icone_tx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(resp) = ureq::get(&url).call() {
+                        let mut bytes = Vec::new();
+                        use std::io::Read;
+                        if resp
+                            .into_reader()
+                            .take(2_000_000)
+                            .read_to_end(&mut bytes)
+                            .is_ok()
+                        {
+                            let _ = tx.send((url, bytes));
+                        }
+                    }
+                });
+            }
+        }
+        let cores = [
+            egui::Color32::from_rgb(124, 58, 237),
+            egui::Color32::from_rgb(37, 99, 235),
+            egui::Color32::from_rgb(10, 160, 110),
+            egui::Color32::from_rgb(217, 119, 6),
+            egui::Color32::from_rgb(11, 126, 164),
+        ];
+        let cor = cores[titulo.len() % cores.len()];
+        let (ret, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+        ui.painter().rect_filled(ret, 12.0, cor);
+        ui.painter().text(
+            ret.center(),
+            egui::Align2::CENTER_CENTER,
+            titulo.chars().next().unwrap_or('A').to_string(),
+            egui::FontId::proportional(18.0),
+            egui::Color32::WHITE,
+        );
+    }
+
+    fn tela_apps(&mut self, ui: &mut egui::Ui) {
+        self.titulo(ui, "Apps", "Ligue, desligue e veja os logs.");
+        let apps = self.apps.clone();
+        if apps.is_empty() {
+            ui.label("Nenhum app carregado ainda.");
+        }
+        let mut acao: Option<Value> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let pal = self.paleta();
+            cartao(paleta_de(self.escuro), ui, |ui| {
+                for (i, app) in apps.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    let id = app["id"].as_str().unwrap_or("").to_string();
+                    let titulo = app["title"].as_str().unwrap_or(&id).to_string();
+                    let rodando = app["running"] == true;
+                    ui.horizontal(|ui| {
+                        self.icone_app(ui, app, &titulo);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(&titulo).strong().color(pal.texto));
+                            ui.horizontal(|ui| {
+                                let (ret, _) = ui.allocate_exact_size(
+                                    egui::vec2(8.0, 8.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(
+                                    ret.center(),
+                                    4.0,
+                                    if rodando {
+                                        egui::Color32::from_rgb(10, 160, 110)
+                                    } else {
+                                        egui::Color32::from_rgb(220, 38, 38)
+                                    },
+                                );
+                                ui.label(
+                                    egui::RichText::new(if rodando {
+                                        "ligado"
+                                    } else {
+                                        "desligado"
+                                    })
+                                    .size(12.0)
+                                    .color(pal.suave),
+                                );
+                            });
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if botao_vazado(paleta_de(self.escuro), ui, "Logs") {
+                                acao = Some(json!({"cmd": "app_logs", "id": id}));
+                            }
+                            if botao_vazado(paleta_de(self.escuro), ui, "Reiniciar") {
+                                acao = Some(json!({"cmd": "app_status", "id": id,
+                                        "action": "restart"}));
+                            }
+                            if botao_principal(ui, if rodando { "Desligar" } else { "Ligar" }) {
+                                acao = Some(json!({"cmd": "app_status", "id": id,
+                                        "action": if rodando { "stop" } else { "start" }}));
+                            }
+                        });
+                    });
+                }
+            });
+            if !self.logs.is_empty() {
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(10, 18, 24))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&self.logs)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(183, 228, 199)),
+                                );
+                            });
+                    });
+            }
+        });
+        if let Some(cmd) = acao {
+            self.comando(cmd);
+        }
+    }
+
+    fn tela_arquivos(&mut self, ui: &mut egui::Ui) {
+        self.titulo(ui, "Arquivos", "Escolha o disco ou a pasta.");
+        if self.raizes.is_empty() {
+            self.comando(json!({"cmd": "roots"}));
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let raizes = self.raizes.clone();
+            let mut escolhida: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                for raiz in &raizes {
+                    let nome = raiz["name"].as_str().unwrap_or("Pasta").to_string();
+                    let caminho = raiz["path"].as_str().unwrap_or("/DATA").to_string();
+                    let disco = raiz["kind"] == "disk";
+                    let usado = raiz["used_bytes"].as_f64();
+                    let total = raiz["total_bytes"].as_f64();
+                    let pal = self.paleta();
+                    let selecionado = self.caminho.starts_with(&caminho);
+                    let resp = egui::Frame::new()
+                        .fill(pal.cartao)
+                        .stroke(egui::Stroke::new(
+                            if selecionado { 2.0_f32 } else { 1.0_f32 },
+                            if selecionado {
+                                egui::Color32::from_rgb(11, 126, 164)
+                            } else {
+                                pal.borda
+                            },
+                        ))
+                        .corner_radius(15)
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_min_width(190.0);
+                            ui.horizontal(|ui| {
+                                let (ret, _) = ui.allocate_exact_size(
+                                    egui::vec2(40.0, 40.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    ret,
+                                    12.0,
+                                    if disco {
+                                        egui::Color32::from_rgb(11, 126, 164)
+                                    } else {
+                                        egui::Color32::from_rgb(10, 160, 110)
+                                    },
+                                );
+                                ui.painter().text(
+                                    ret.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    if disco { "▣" } else { "▤" },
+                                    egui::FontId::proportional(20.0),
+                                    egui::Color32::WHITE,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&nome)
+                                            .strong()
+                                            .color(pal.texto),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(if disco {
+                                            format!("{} de {}", gb(usado), gb(total))
+                                        } else {
+                                            caminho.clone()
+                                        })
+                                        .size(12.0)
+                                        .color(pal.suave),
+                                    );
+                                });
+                            });
+                            if disco {
+                                if let (Some(u), Some(t)) = (usado, total) {
+                                    if t > 0.0 {
+                                        ui.add_space(6.0);
+                                        let (ret, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(ret, 99.0, pal.trilha);
+                                        let mut cheio = ret;
+                                        cheio.set_width(ret.width() * (u / t) as f32);
+                                        ui.painter().rect_filled(
+                                            cheio,
+                                            99.0,
+                                            egui::Color32::from_rgb(11, 126, 164),
+                                        );
+                                    }
+                                }
+                            }
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if resp.clicked() {
+                        escolhida = Some(caminho);
+                    }
+                }
+            });
+            if let Some(caminho) = escolhida {
+                self.caminho = caminho.clone();
+                self.comando(json!({"cmd": "files", "path": caminho}));
+            }
+            ui.add_space(12.0);
+            // SMB fácil: um botão resolve letra, compartilhamento e
+            // credencial, mapeia e abre no Explorer.
+            let pal = self.paleta();
+            cartao(paleta_de(self.escuro), ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Disco no Windows, por SMB")
+                        .strong()
+                        .size(15.0)
+                        .color(pal.texto),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Um toque mapeia o disco do servidor como letra do Windows e abre no Explorer, igual ao cliente oficial. Usa o endereço da conexão atual, rede local ou Tailscale.",
+                    )
+                    .size(12.5)
+                    .color(pal.suave),
+                );
+                ui.add_space(8.0);
+                match self.smb_mapeado.clone() {
+                    Some(letra) => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Mapeado como {letra} de {}",
+                                    self.smb_share
+                                ))
+                                .strong()
+                                .color(egui::Color32::from_rgb(10, 160, 110)),
+                            );
+                            if botao_principal(ui, "Abrir no Explorer") {
+                                abrir_url(&format!("{letra}\\"));
+                            }
+                            if botao_vazado(paleta_de(self.escuro), ui, "Desmapear") {
+                                self.tarefa_smb("desmapear");
+                            }
+                        });
+                    }
+                    None => {
+                        if botao_principal(ui, "Mapear e abrir") {
+                            self.tarefa_smb_facil();
+                        }
+                    }
+                }
+                if !self.smb_status.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(&self.smb_status)
+                            .size(12.5)
+                            .color(pal.suave),
+                    );
+                }
+                ui.add_space(6.0);
+                if botao_vazado(
+                    paleta_de(self.escuro),
+                    ui,
+                    if self.smb_avancado {
+                        "Esconder opções avançadas"
+                    } else {
+                        "Opções avançadas"
+                    },
+                ) {
+                    self.smb_avancado = !self.smb_avancado;
+                }
+                if self.smb_avancado {
+                    ui.add_space(8.0);
+                    campo(paleta_de(self.escuro), ui, "Compartilhamento", &mut self.smb_share, false);
+                    campo(paleta_de(self.escuro), ui, "Letra do disco", &mut self.smb_letter, false);
+                    campo(paleta_de(self.escuro), ui, "Usuário do SMB", &mut self.smb_user, false);
+                    campo(paleta_de(self.escuro), ui, "Senha do SMB", &mut self.smb_password, true);
+                    ui.checkbox(
+                        &mut self.smb_persistent,
+                        "Reconectar ao entrar no Windows",
+                    );
+                    ui.horizontal(|ui| {
+                        if botao_vazado(paleta_de(self.escuro), ui, "Mapear com estas opções") {
+                            self.salvar_config();
+                            self.tarefa_smb("mapear");
+                        }
+                        if botao_vazado(paleta_de(self.escuro), ui, "Ver estado") {
+                            self.tarefa_smb("estado");
+                        }
+                    });
+                }
+            });
+            ui.add_space(12.0);
+            cartao(paleta_de(self.escuro), ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Pasta:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.caminho)
+                            .desired_width(300.0)
+                            .margin(egui::Margin::symmetric(11, 9)),
+                    );
+                    if botao_vazado(paleta_de(self.escuro), ui, "Abrir") {
+                        let caminho = self.caminho.clone();
+                        self.comando(json!({"cmd": "files", "path": caminho}));
+                    }
+                    if botao_vazado(paleta_de(self.escuro), ui, "Voltar") {
+                        let pai = self
+                            .caminho
+                            .trim_end_matches('/')
+                            .rsplit_once('/')
+                            .map(|(p, _)| {
+                                if p.is_empty() {
+                                    "/".to_string()
+                                } else {
+                                    p.to_string()
+                                }
+                            })
+                            .unwrap_or_else(|| "/".into());
+                        self.caminho = pai.clone();
+                        self.comando(json!({"cmd": "files", "path": pai}));
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Baixar salva na pasta Downloads. Também dá para arrastar arquivos para esta janela para enviar.",
+                    )
+                    .size(12.5)
+                    .color(pal.suave),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Enviar arquivo do PC:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.upload_path)
+                            .desired_width(260.0)
+                            .margin(egui::Margin::symmetric(11, 9)),
+                    );
+                    if botao_vazado(paleta_de(self.escuro), ui, "Enviar") {
+                        match std::fs::read(&self.upload_path) {
+                            Ok(bytes) => {
+                                let nome = std::path::Path::new(&self.upload_path)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "arquivo".into());
+                                let dir = self.caminho.clone();
+                                self.comando(json!({"cmd": "upload", "dir": dir,
+                                    "filename": nome,
+                                    "base64": farol_core::base64_encode(&bytes)}));
+                            }
+                            Err(e) => {
+                                self.aviso = format!("Não deu para ler o arquivo: {e}")
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                let arquivos = self.arquivos.clone();
+                let mut abrir: Option<String> = None;
+                let mut acao_download: Option<String> = None;
+                if arquivos.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Esta pasta está vazia.").color(pal.suave),
+                    );
+                }
+                for item in &arquivos {
+                    let nome = item["name"].as_str().unwrap_or("").to_string();
+                    let pasta = item["is_dir"] == true;
+                    ui.horizontal(|ui| {
+                        let (ret, _) =
+                            ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            ret,
+                            10.0,
+                            if pasta {
+                                egui::Color32::from_rgb(10, 160, 110)
+                            } else {
+                                egui::Color32::from_rgb(93, 113, 128)
+                            },
+                        );
+                        ui.painter().text(
+                            ret.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if pasta { "▤" } else { "▦" },
+                            egui::FontId::proportional(16.0),
+                            egui::Color32::WHITE,
+                        );
+                        if pasta {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(&nome)
+                                            .strong()
+                                            .color(pal.texto),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                abrir = item["path"].as_str().map(str::to_string);
+                            }
+                        } else {
+                            ui.label(egui::RichText::new(&nome).color(pal.texto));
+                            ui.label(
+                                egui::RichText::new(gb(texto_numero(item, "size_bytes")))
+                                    .size(12.0)
+                                    .color(pal.suave),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if botao_vazado(paleta_de(self.escuro), ui, "Baixar") {
+                                        if let Some(caminho) = item["path"].as_str() {
+                                            acao_download = Some(caminho.to_string());
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                    });
+                }
+                if let Some(caminho) = abrir {
+                    self.caminho = caminho.clone();
+                    self.comando(json!({"cmd": "files", "path": caminho}));
+                }
+                if let Some(caminho) = acao_download {
+                    self.comando(json!({"cmd": "download", "path": caminho}));
+                }
+            });
+        });
+    }
+
+    fn tela_atalhos(&mut self, ui: &mut egui::Ui) {
+        self.titulo(ui, "Atalhos", "Seus serviços em um toque.");
+        let apps = self.apps.clone();
+        let pal = self.paleta();
+        cartao(paleta_de(self.escuro), ui, |ui| {
+            for (i, (id, nome, detalhe)) in [
+                ("jellyfin", "Jellyfin", "Filmes e séries"),
+                ("qbittorrent", "qBittorrent", "Downloads"),
+                ("domus", "Domus", "Casa inteligente"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                if i > 0 {
+                    ui.separator();
+                }
+                let app = apps.iter().find(|a| a["id"].as_str() == Some(id));
+                let url = app.and_then(|a| a["web_url"].as_str()).map(str::to_string);
+                ui.horizontal(|ui| {
+                    if let Some(app) = app {
+                        self.icone_app(ui, app, nome);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(*nome).strong().color(pal.texto));
+                        ui.label(
+                            egui::RichText::new(if url.is_some() {
+                                detalhe.to_string()
+                            } else {
+                                format!("{detalhe}, endereço ainda não descoberto")
+                            })
+                            .size(12.0)
+                            .color(pal.suave),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(url) = &url {
+                            if botao_principal(ui, "Abrir") {
+                                abrir_url(url);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        ui.add_space(12.0);
+        cartao(paleta_de(self.escuro), ui, |ui| {
+            ui.label(
+                egui::RichText::new("Por que atalhos?")
+                    .strong()
+                    .size(15.0)
+                    .color(pal.texto),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "O endereço muda entre casa e Tailscale. O app sabe qual está valendo e abre cada serviço no endereço certo.",
+                )
+                .size(12.5)
+                .color(pal.suave),
+            );
+        });
+    }
+
+    fn tela_ajustes(&mut self, ui: &mut egui::Ui) {
+        self.titulo(ui, "Ajustes", "");
+        let pal = self.paleta();
+        cartao(paleta_de(self.escuro), ui, |ui| {
+            if ui.checkbox(&mut self.escuro, "Tema escuro").changed() {
+                self.salvar_config();
+            }
+            if ui
+                .checkbox(
+                    &mut self.fechar_para_bandeja,
+                    "Fechar esconde para a bandeja",
+                )
+                .changed()
+            {
+                self.salvar_config();
+            }
+            if ui
+                .checkbox(
+                    &mut self.reconectar,
+                    "Reconectar automaticamente no último servidor",
+                )
+                .changed()
+            {
+                self.salvar_config();
+            }
+            if ui
+                .checkbox(
+                    &mut self.iniciar_com_windows,
+                    "Iniciar com o Windows, direto na bandeja",
+                )
+                .changed()
+            {
+                definir_autostart(self.iniciar_com_windows);
+                self.salvar_config();
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if botao_vazado(paleta_de(self.escuro), ui, "Procurar atualização") {
+                    self.comando(json!({"cmd": "check_update", "repo": ""}));
+                }
+                if botao_vazado(paleta_de(self.escuro), ui, "Sair da conta") {
+                    self.comando(json!({"cmd": "logout"}));
+                }
+            });
+            ui.label(
+                egui::RichText::new(format!(
+                    "Versão {} (cliente independente para ZimaOS).",
+                    farol_core::VERSION
+                ))
+                .size(12.0)
+                .color(pal.suave),
+            );
+        });
+        ui.add_space(12.0);
+        cartao(paleta_de(self.escuro), ui, |ui| {
+            ui.label(
+                egui::RichText::new("Apoie o Farol")
+                    .strong()
+                    .size(15.0)
+                    .color(pal.texto),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "O Farol é gratuito e feito por uma pessoa só. Se ele te ajuda, considere pagar um café.",
+                )
+                .size(12.5)
+                .color(pal.suave),
+            );
+            ui.add_space(8.0);
+            if botao_principal(ui, "Apoiar no Ko-fi") {
+                abrir_url("https://ko-fi.com/harleynascimento");
+            }
+        });
+    }
+}
+
+fn paleta_de(escuro: bool) -> Paleta {
+    if escuro {
+        Paleta {
+            cartao: egui::Color32::from_rgb(24, 38, 50),
+            borda: egui::Color32::from_rgb(42, 61, 75),
+            texto: egui::Color32::from_rgb(238, 246, 250),
+            suave: egui::Color32::from_rgb(157, 180, 194),
+            campo: egui::Color32::from_rgb(30, 48, 62),
+            trilha: egui::Color32::from_rgb(30, 48, 62),
+        }
+    } else {
+        Paleta {
+            cartao: egui::Color32::WHITE,
+            borda: egui::Color32::from_rgb(219, 228, 234),
+            texto: egui::Color32::from_rgb(20, 33, 43),
+            suave: egui::Color32::from_rgb(93, 113, 128),
+            campo: egui::Color32::WHITE,
+            trilha: egui::Color32::from_rgb(226, 234, 240),
+        }
+    }
+}
+
+fn cartao(pal: Paleta, ui: &mut egui::Ui, conteudo: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(pal.cartao)
+        .stroke(egui::Stroke::new(1.0_f32, pal.borda))
+        .corner_radius(15)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, conteudo);
+}
+
+fn botao_principal(ui: &mut egui::Ui, rotulo: &str) -> bool {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(rotulo)
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .fill(egui::Color32::from_rgb(11, 126, 164))
+        .corner_radius(11)
+        .min_size(egui::vec2(0.0, 38.0)),
+    )
+    .clicked()
+}
+
+fn botao_vazado(pal: Paleta, ui: &mut egui::Ui, rotulo: &str) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new(rotulo).strong().color(pal.texto))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                egui::Color32::from_rgb(207, 219, 227),
+            ))
+            .corner_radius(10)
+            .min_size(egui::vec2(0.0, 34.0)),
+    )
+    .clicked()
+}
+
+fn campo(pal: Paleta, ui: &mut egui::Ui, rotulo: &str, valor: &mut String, senha: bool) {
+    ui.label(egui::RichText::new(rotulo).size(12.0).color(pal.suave));
+    ui.add(
+        egui::TextEdit::singleline(valor)
+            .password(senha)
+            .desired_width(340.0)
+            .margin(egui::Margin::symmetric(11, 9))
+            .background_color(pal.campo),
+    );
+    ui.add_space(4.0);
+}
+
+#[derive(Clone, Copy)]
+struct Paleta {
+    cartao: egui::Color32,
+    borda: egui::Color32,
+    texto: egui::Color32,
+    suave: egui::Color32,
+    campo: egui::Color32,
+    trilha: egui::Color32,
+}
+
+fn visuals_farol(escuro: bool) -> egui::Visuals {
+    let destaque = egui::Color32::from_rgb(11, 126, 164);
+    let mut v = if escuro {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    if escuro {
+        v.panel_fill = egui::Color32::from_rgb(16, 27, 36);
+        v.window_fill = egui::Color32::from_rgb(22, 34, 44);
+        v.extreme_bg_color = egui::Color32::from_rgb(16, 26, 34);
+        v.faint_bg_color = egui::Color32::from_rgb(28, 42, 54);
+    } else {
+        v.panel_fill = egui::Color32::from_rgb(243, 246, 248);
+        v.window_fill = egui::Color32::from_rgb(243, 246, 248);
+        v.extreme_bg_color = egui::Color32::WHITE;
+        v.faint_bg_color = egui::Color32::WHITE;
+    }
+    v.override_text_color = Some(if escuro {
+        egui::Color32::from_rgb(238, 246, 250)
+    } else {
+        egui::Color32::from_rgb(20, 33, 43)
+    });
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(
+        1.0_f32,
+        if escuro {
+            egui::Color32::from_rgb(42, 61, 75)
+        } else {
+            egui::Color32::from_rgb(219, 228, 234)
+        },
+    );
+    v.selection.bg_fill = destaque;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    v.hyperlink_color = destaque;
+    for widget in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        widget.corner_radius = egui::CornerRadius::same(11);
+    }
+    v.widgets.inactive.bg_fill = if escuro {
+        egui::Color32::from_rgb(28, 42, 54)
+    } else {
+        egui::Color32::WHITE
+    };
+    v.widgets.hovered.bg_fill = destaque.gamma_multiply(0.25);
+    v.widgets.active.bg_fill = destaque;
+    v
+}
+
+fn executar_smb(
+    acao: &str,
+    letra: &str,
+    unc: &str,
+    usuario: &str,
+    senha: &str,
+    persistente: bool,
+) -> String {
+    #[cfg(not(windows))]
+    {
+        let _ = (acao, letra, unc, usuario, senha, persistente);
+        "O mapeamento SMB só existe na versão Windows.".into()
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("net");
+        match acao {
+            "mapear" | "mapear_e_abrir" => {
+                cmd.arg("use").arg(letra).arg(unc);
+                if !usuario.is_empty() {
+                    cmd.arg(format!("/user:{usuario}"));
+                    if !senha.is_empty() {
+                        cmd.arg(senha);
+                    }
+                }
+                cmd.arg(if persistente {
+                    "/persistent:yes"
+                } else {
+                    "/persistent:no"
+                });
+            }
+            "desmapear" => {
+                cmd.arg("use").arg(letra).arg("/delete").arg("/y");
+            }
+            _ => {
+                cmd.arg("use").arg(letra);
+            }
+        }
+        match cmd.output() {
+            Ok(saida) => {
+                let texto = String::from_utf8_lossy(&saida.stdout).trim().to_string();
+                let erro = String::from_utf8_lossy(&saida.stderr).trim().to_string();
+                if saida.status.success() {
+                    match acao {
+                        "mapear_e_abrir" => {
+                            abrir_url(&format!("{letra}\\"));
+                            format!("Disco {letra} mapeado para {unc} e aberto no Explorer.")
+                        }
+                        "mapear" => format!("Disco {letra} mapeado para {unc}."),
+                        "desmapear" => format!("Disco {letra} desmapeado."),
+                        _ => {
+                            if texto.is_empty() {
+                                format!("Disco {letra} sem mapeamento.")
+                            } else {
+                                texto
+                            }
+                        }
+                    }
+                } else if erro.contains("85") || texto.contains("85") {
+                    format!("A letra {letra} já está em uso. Escolha outra letra.")
+                } else if erro.contains("1219") || texto.contains("1219") {
+                    "O Windows já tem outra credencial para este servidor. Desmapeie o disco antigo ou use o mesmo usuário.".into()
+                } else if erro.contains("1326") || texto.contains("1326") {
+                    "Usuário ou senha do SMB não conferem.".into()
+                } else {
+                    let detalhe = if erro.is_empty() { texto } else { erro };
+                    format!("Não deu para concluir o SMB: {detalhe}")
+                }
+            }
+            Err(e) => format!("Não deu para chamar o Windows para o SMB: {e}"),
+        }
+    }
+}
+
+fn definir_autostart(ligar: bool) {
+    #[cfg(windows)]
+    {
+        if ligar {
+            if let Ok(exe) = std::env::current_exe() {
+                let valor = format!("\"{}\" --minimized", exe.display());
+                let _ = std::process::Command::new("reg")
+                    .args([
+                        "add",
+                        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        "/v",
+                        "Farol",
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        &valor,
+                        "/f",
+                    ])
+                    .output();
+            }
+        } else {
+            let _ = std::process::Command::new("reg")
+                .args([
+                    "delete",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                    "/v",
+                    "Farol",
+                    "/f",
+                ])
+                .output();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = ligar;
+}
+
+fn main() -> eframe::Result {
+    let minimizado = std::env::args().any(|a| a == "--minimized");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([880.0, 560.0])
+            .with_min_inner_size([640.0, 440.0])
+            .with_visible(!minimizado)
+            .with_title("Farol"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Farol",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))),
+    )
+}
