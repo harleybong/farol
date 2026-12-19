@@ -608,6 +608,15 @@ impl eframe::App for App {
         // Sem redesenho periódico parado: a bandeja age direto no
         // handler do clique. Redesenhar a cada 300 ms fazia a tela
         // tremer e recalcular o layout sem necessidade.
+        // Tela cheia e maximizar proibidos a pedido do Harley:
+        // se algo tentar, volta para janela normal na hora.
+        // Redimensionar pelas bordas e minimizar continuam.
+        if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
         ctx.set_visuals(visuals_farol(self.escuro));
         ctx.style_mut(|estilo| {
             estilo.spacing.item_spacing = egui::vec2(12.0, 12.0);
@@ -622,6 +631,110 @@ impl eframe::App for App {
                 .text_styles
                 .insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
         });
+
+        // Menu lateral fixo da prévia aprovada: logo, telas e
+        // Tema embaixo, item ativo destacado.
+        {
+            let pal = self.paleta();
+            let fundo_rail = if self.escuro {
+                egui::Color32::from_rgb(16, 29, 39)
+            } else {
+                egui::Color32::WHITE
+            };
+            egui::SidePanel::left("menu_lateral")
+                .exact_width(190.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(fundo_rail)
+                        .inner_margin(egui::Margin::same(12)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let (ret, _) =
+                            ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(ret, 11.0, egui::Color32::from_rgb(11, 126, 164));
+                        ui.painter().text(
+                            ret.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "F",
+                            egui::FontId::proportional(18.0),
+                            egui::Color32::WHITE,
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Farol")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(pal.texto),
+                            );
+                            ui.label(egui::RichText::new("ZimaOS").size(11.0).color(pal.suave));
+                        });
+                    });
+                    ui.add_space(16.0);
+                    for (tela, rotulo) in [
+                        (Tela::Painel, "Painel"),
+                        (Tela::Apps, "Apps"),
+                        (Tela::Arquivos, "Arquivos"),
+                        (Tela::Atalhos, "Atalhos"),
+                        (Tela::Ajustes, "Ajustes"),
+                    ] {
+                        let ativo = self.tela == tela;
+                        let botao = ui.add_sized(
+                            [ui.available_width(), 42.0],
+                            egui::Button::new(
+                                egui::RichText::new(rotulo)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(if ativo {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        pal.suave
+                                    }),
+                            )
+                            .fill(if ativo {
+                                egui::Color32::from_rgb(23, 56, 74)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .corner_radius(12),
+                        );
+                        if botao.clicked() && self.conectado {
+                            self.tela = tela;
+                            match tela {
+                                Tela::Painel => self.atualizar_tudo(),
+                                Tela::Apps => self.comando(json!({"cmd": "apps"})),
+                                Tela::Arquivos => {
+                                    let caminho = self.caminho.clone();
+                                    self.comando(json!({"cmd": "files", "path": caminho}))
+                                }
+                                _ => {}
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 42.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Tema")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(pal.suave),
+                                )
+                                .fill(egui::Color32::TRANSPARENT)
+                                .corner_radius(12),
+                            )
+                            .clicked()
+                        {
+                            self.escuro = !self.escuro;
+                            self.salvar_config();
+                        }
+                    });
+                });
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16)))
@@ -647,34 +760,6 @@ impl eframe::App for App {
                     Tela::Ajustes => ("Ajustes", "Tema, conexão e apoio".into()),
                 };
                 ui.horizontal(|ui| {
-                    let (ret, _) =
-                        ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::hover());
-                    let pintor = ui.painter();
-                    pintor.rect_filled(ret, 15.0, egui::Color32::from_rgb(16, 27, 36));
-                    let centro = ret.center();
-                    pintor.circle_filled(
-                        egui::pos2(centro.x, ret.top() + 16.0),
-                        6.0,
-                        egui::Color32::from_rgb(255, 220, 90),
-                    );
-                    pintor.add(egui::Shape::convex_polygon(
-                        vec![
-                            egui::pos2(centro.x - 8.0, ret.bottom() - 8.0),
-                            egui::pos2(centro.x - 4.0, ret.top() + 22.0),
-                            egui::pos2(centro.x + 4.0, ret.top() + 22.0),
-                            egui::pos2(centro.x + 8.0, ret.bottom() - 8.0),
-                        ],
-                        egui::Color32::WHITE,
-                        egui::Stroke::NONE,
-                    ));
-                    pintor.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(centro.x - 6.0, ret.top() + 30.0),
-                            egui::pos2(centro.x + 6.0, ret.top() + 36.0),
-                        ),
-                        2.0,
-                        egui::Color32::from_rgb(230, 80, 70),
-                    );
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(titulo_tela)
@@ -688,23 +773,26 @@ impl eframe::App for App {
                                 .color(pal.suave),
                         );
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_sized(
-                                [92.0, 46.0],
-                                egui::Button::new(
-                                    egui::RichText::new("Tema").strong().color(pal.texto),
-                                )
-                                .fill(pal.cartao)
-                                .stroke(egui::Stroke::new(1.0_f32, pal.borda))
-                                .corner_radius(14),
-                            )
-                            .clicked()
-                        {
-                            self.escuro = !self.escuro;
-                            self.salvar_config();
-                        }
-                    });
+                    if self.conectado {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::new()
+                                .fill(if self.escuro {
+                                    egui::Color32::from_rgb(18, 53, 40)
+                                } else {
+                                    egui::Color32::from_rgb(220, 245, 233)
+                                })
+                                .corner_radius(99)
+                                .inner_margin(egui::Margin::symmetric(12, 7))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Online")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(10, 160, 110)),
+                                    );
+                                });
+                        });
+                    }
                 });
                 ui.add_space(14.0);
                 if !self.aviso.is_empty() {
@@ -740,7 +828,7 @@ impl eframe::App for App {
                     }
                 });
                 ui.add_space(8.0);
-                let altura_nav = if self.conectado { 86.0 } else { 0.0 };
+                let altura_nav = 0.0;
                 let altura_conteudo = (ui.available_height() - altura_nav).max(120.0);
                 ui.allocate_ui(
                     egui::vec2(ui.available_width(), altura_conteudo),
@@ -753,88 +841,6 @@ impl eframe::App for App {
                         Tela::Ajustes => self.tela_ajustes(ui),
                     },
                 );
-                if self.conectado {
-                    ui.add_space(12.0);
-                    // Barra flutuante igual à de baixo do Android:
-                    // margem, cantos bem arredondados, sombra e
-                    // item ativo em cápsula azul suave.
-                    egui::Frame::new()
-                        .fill(pal.cartao)
-                        .stroke(egui::Stroke::new(1.0_f32, pal.borda))
-                        .corner_radius(26)
-                        .inner_margin(egui::Margin::same(6))
-                        .shadow(egui::Shadow {
-                            offset: [0, 6],
-                            blur: 18,
-                            spread: 0,
-                            color: egui::Color32::from_black_alpha(60),
-                        })
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            // Largura tirada da janela, não do
-                            // conteúdo: dentro do cartão a largura
-                            // disponível vinha do quadro anterior e
-                            // os itens vazavam em janela estreita.
-                            // Desconta margem do painel, margem do
-                            // cartão e os quatro respiros de 6.
-                            let largura_util =
-                                (ui.ctx().screen_rect().width() - 32.0 - 12.0).max(200.0);
-                            ui.set_min_width(largura_util);
-                            ui.set_max_width(largura_util);
-                            ui.horizontal(|ui| {
-                                let largura = ((largura_util - 24.0) / 5.0).floor();
-                                for (tela, rotulo) in [
-                                    (Tela::Painel, "Painel"),
-                                    (Tela::Apps, "Apps"),
-                                    (Tela::Arquivos, "Arquivos"),
-                                    (Tela::Atalhos, "Atalhos"),
-                                    (Tela::Ajustes, "Ajustes"),
-                                ] {
-                                    let ativo = self.tela == tela;
-                                    if ui
-                                        .add_sized(
-                                            [largura, 52.0],
-                                            egui::Button::new(
-                                                egui::RichText::new(rotulo)
-                                                    .size(14.0)
-                                                    .strong()
-                                                    .color(if ativo {
-                                                        egui::Color32::from_rgb(11, 126, 164)
-                                                    } else {
-                                                        pal.suave
-                                                    }),
-                                            )
-                                            .fill(if ativo {
-                                                if self.escuro {
-                                                    egui::Color32::from_rgb(18, 48, 62)
-                                                } else {
-                                                    egui::Color32::from_rgb(224, 240, 247)
-                                                }
-                                            } else {
-                                                egui::Color32::TRANSPARENT
-                                            })
-                                            .corner_radius(20)
-                                            .wrap_mode(egui::TextWrapMode::Truncate),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.tela = tela;
-                                        match tela {
-                                            Tela::Painel => self.atualizar_tudo(),
-                                            Tela::Apps => self.comando(json!({"cmd": "apps"})),
-                                            Tela::Arquivos => {
-                                                let caminho = self.caminho.clone();
-                                                self.comando(
-                                                    json!({"cmd": "files", "path": caminho}),
-                                                )
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                }
             });
     }
 }
@@ -851,7 +857,7 @@ impl App {
 
     fn medidor(&self, ui: &mut egui::Ui, rotulo: &str, valor: String, fracao: Option<f32>) {
         let pal = self.paleta();
-        let largura = ((ui.available_width() - 12.0) / 2.0 - 32.0).max(180.0);
+        let largura = ((ui.available_width() - 36.0) / 4.0 - 32.0).max(110.0);
         cartao_fixo(paleta_de(self.escuro), ui, largura, |ui| {
             ui.set_min_width(largura);
             ui.set_max_width(largura);
@@ -1030,46 +1036,96 @@ impl App {
                         None,
                     );
                 });
-                if let Some(disks) = dash["disks"].as_array() {
-                    if !disks.is_empty() {
-                        ui.add_space(12.0);
-                        let pal = self.paleta();
-                        cartao(paleta_de(self.escuro), ui, |ui| {
+                ui.add_space(12.0);
+                // Apps rodando e armazenamento lado a lado, como
+                // na prévia aprovada.
+                {
+                    let pal = self.paleta();
+                    let largura = ((ui.available_width() - 12.0) / 2.0 - 32.0).max(200.0);
+                    let apps = self.apps.clone();
+                    let mut abrir: Option<String> = None;
+                    ui.horizontal(|ui| {
+                        cartao_fixo(paleta_de(self.escuro), ui, largura, |ui| {
+                            ui.set_min_width(largura);
                             ui.label(
-                                egui::RichText::new("Discos")
-                                    .strong()
-                                    .size(15.0)
-                                    .color(pal.texto),
+                                egui::RichText::new("APPS RODANDO")
+                                    .size(11.0)
+                                    .color(pal.suave),
                             );
-                            for disk in disks {
+                            let rodando: Vec<&Value> =
+                                apps.iter().filter(|a| a["running"] == true).collect();
+                            if rodando.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Nenhum app rodando agora.")
+                                        .color(pal.suave),
+                                );
+                            }
+                            for app in rodando.iter().take(5) {
+                                ui.horizontal(|ui| {
+                                    let (ret, _) = ui.allocate_exact_size(
+                                        egui::vec2(8.0, 8.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        ret.center(),
+                                        4.0,
+                                        egui::Color32::from_rgb(10, 160, 110),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(app["title"].as_str().unwrap_or("App"))
+                                            .color(pal.texto),
+                                    );
+                                    if let Some(url) = app["web_url"].as_str() {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if botao_vazado(paleta_de(self.escuro), ui, "Abrir")
+                                                {
+                                                    abrir = Some(url.to_string());
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                        cartao_fixo(paleta_de(self.escuro), ui, largura, |ui| {
+                            ui.set_min_width(largura);
+                            ui.label(
+                                egui::RichText::new("ARMAZENAMENTO")
+                                    .size(11.0)
+                                    .color(pal.suave),
+                            );
+                            let disks = dash["disks"].as_array().cloned().unwrap_or_default();
+                            if disks.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Sem dados de disco.").color(pal.suave),
+                                );
+                            }
+                            for disk in &disks {
                                 let usado = texto_numero(disk, "used_bytes");
                                 let total = texto_numero(disk, "total_bytes");
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            disk["name"].as_str().unwrap_or("Disco"),
-                                        )
-                                        .strong()
-                                        .color(pal.texto),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} de {}",
-                                            gb(usado),
-                                            gb(total)
-                                        ))
-                                        .color(pal.suave),
-                                    );
-                                });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: {} de {}",
+                                        disk["name"].as_str().unwrap_or("Disco"),
+                                        gb(usado),
+                                        gb(total)
+                                    ))
+                                    .strong()
+                                    .color(pal.texto),
+                                );
                                 if let (Some(u), Some(t)) = (usado, total) {
                                     if t > 0.0 {
                                         let (ret, _) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 7.0),
+                                            egui::vec2(largura, 7.0),
                                             egui::Sense::hover(),
                                         );
                                         ui.painter().rect_filled(ret, 99.0, pal.trilha);
                                         let mut cheio = ret;
-                                        cheio.set_width(ret.width() * (u / t) as f32);
+                                        cheio.set_width(
+                                            ret.width() * (u / t).clamp(0.0, 1.0) as f32,
+                                        );
                                         ui.painter().rect_filled(
                                             cheio,
                                             99.0,
@@ -1080,6 +1136,9 @@ impl App {
                                 ui.add_space(6.0);
                             }
                         });
+                    });
+                    if let Some(url) = abrir {
+                        abrir_url(&url);
                     }
                 }
                 ui.add_space(12.0);
@@ -2030,6 +2089,11 @@ fn main() -> eframe::Result {
             .with_inner_size([880.0, 560.0])
             .with_min_inner_size([760.0, 520.0])
             .with_visible(!minimizado)
+            .with_maximized(false)
+            .with_fullscreen(false)
+            .with_maximize_button(false)
+            .with_minimize_button(true)
+            .with_resizable(true)
             .with_title("Farol"),
         ..Default::default()
     };
