@@ -46,6 +46,8 @@ struct App {
     icones_pendentes: HashSet<String>,
     icone_tx: Sender<(String, Vec<u8>)>,
     icone_rx: Receiver<(String, Vec<u8>)>,
+    // Só lido pelo seletor de arquivos no Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
     escolha_tx: Sender<String>,
     escolha_rx: Receiver<String>,
     caminho: String,
@@ -80,10 +82,14 @@ struct App {
     // 2 apps, 3 sair. Compartilhada com o handler do menu.
     #[cfg(windows)]
     tray_acao: Arc<std::sync::atomic::AtomicU8>,
+    // Só lido pela bandeja no Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
     sair_de_verdade: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl App {
+    // O ctx só é usado para criar a bandeja no Windows.
+    #[cfg_attr(not(windows), allow(unused_variables))]
     fn new(ctx: &egui::Context) -> Self {
         let (tx, rx) = channel();
         let (aviso_tx, aviso_rx) = channel();
