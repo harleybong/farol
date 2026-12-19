@@ -2203,8 +2203,8 @@ class MainActivity : Activity() {
                 val mensagem = dados.optString("message")
                 mostrarAviso(
                     mensagem.ifEmpty {
-                        if (dados.optBoolean("update_available")) {
-                            "Há uma versão nova: ${dados.optString("latest_version")}."
+                        if (dados.optBoolean("newer")) {
+                            "Há uma versão nova: ${dados.optString("latest")}."
                         } else {
                             "Você já está na versão mais nova."
                         }
