@@ -1667,15 +1667,17 @@ impl Farol {
         duracao_ms: u64,
         conteudo: Div,
     ) -> AnyElement {
-        let id = ElementId::NamedInteger(
-            nome.into(),
-            self.geracao * 10_000 + self.tela.indice() * 1_000 + indice,
-        );
+        let id = ElementId::NamedInteger(nome.into(), self.tela.indice() * 1_000 + indice);
+        // Id estável por tela e só opacidade: selecionar aba não
+        // reinicia a entrada nem desloca botão ou conteúdo.
         conteudo
+            .w_full()
+            .min_w_0()
             .with_animation(
                 id,
-                Animation::new(Duration::from_millis(duracao_ms)).with_easing(ease_out_quint()),
-                |el, delta| el.relative().top(px((1.0 - delta) * 10.0)).opacity(delta),
+                Animation::new(Duration::from_millis(duracao_ms.min(380)))
+                    .with_easing(ease_out_quint()),
+                |el, delta| el.opacity(0.25 + 0.75 * delta),
             )
             .into_any_element()
     }
@@ -1693,6 +1695,7 @@ impl Farol {
         let rotulo = rotulo.into();
         let base = div()
             .id(id)
+            .flex_none()
             .rounded(px(13.0))
             .px(px(16.0))
             .py(px(10.0))
@@ -1707,8 +1710,8 @@ impl Farol {
                 .text_color(rgb(0xffffff))
                 .shadow_md()
                 .relative()
-                .hover(|s| s.shadow_lg().opacity(0.94).top(px(-1.0)))
-                .active(|s| s.opacity(0.85).top(px(1.0)))
+                .hover(|s| s.shadow_lg().opacity(0.94))
+                .active(|s| s.opacity(0.85))
         } else {
             base.bg(rgb(tema.cartao2))
                 .border_1()
@@ -1719,9 +1722,8 @@ impl Farol {
                     s.bg(rgb(tema.hover))
                         .border_color(rgb(tema.borda_hover))
                         .shadow_md()
-                        .top(px(-1.0))
                 })
-                .active(|s| s.opacity(0.85).top(px(1.0)))
+                .active(|s| s.opacity(0.85))
         };
         if desabilitado {
             estilizado.opacity(0.45).into_any_element()
@@ -1745,6 +1747,7 @@ impl Farol {
         let rotulo = rotulo.into();
         let base = div()
             .id(id)
+            .flex_none()
             .rounded(px(10.0))
             .px(px(11.0))
             .py(px(6.0))
@@ -1759,8 +1762,8 @@ impl Farol {
                 .text_color(rgb(0xffffff))
                 .shadow_md()
                 .relative()
-                .hover(|s| s.shadow_lg().opacity(0.94).top(px(-1.0)))
-                .active(|s| s.opacity(0.85).top(px(1.0)))
+                .hover(|s| s.shadow_lg().opacity(0.94))
+                .active(|s| s.opacity(0.85))
         } else {
             base.bg(rgb(tema.cartao2))
                 .border_1()
@@ -1771,9 +1774,8 @@ impl Farol {
                     s.bg(rgb(tema.hover))
                         .border_color(rgb(tema.borda_hover))
                         .shadow_md()
-                        .top(px(-1.0))
                 })
-                .active(|s| s.opacity(0.85).top(px(1.0)))
+                .active(|s| s.opacity(0.85))
         };
         estilizado
             .cursor_pointer()
@@ -1785,6 +1787,8 @@ impl Farol {
         let tema = self.tema();
         div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .bg(degrade(160.0, tema.cartao2, tema.cartao))
             .border_1()
             .border_color(rgb(tema.borda))
@@ -1795,17 +1799,16 @@ impl Farol {
             .flex_col()
             .gap(px(10.0))
             .relative()
-            .hover(|s| {
-                s.border_color(rgb(tema.borda_hover))
-                    .shadow_xl()
-                    .top(px(-1.0))
-            })
+            .hover(|s| s.border_color(rgb(tema.borda_hover)).shadow_xl())
             .children(filhos)
     }
 
     fn texto_suave(&self, texto: impl Into<SharedString>, tamanho: f32) -> AnyElement {
         let tema = self.tema();
         div()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
             .text_size(px(tamanho))
             .text_color(rgb(tema.suave))
             .child(texto.into())
@@ -1815,6 +1818,9 @@ impl Farol {
     fn texto_forte(&self, texto: impl Into<SharedString>, tamanho: f32) -> AnyElement {
         let tema = self.tema();
         div()
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
             .text_size(px(tamanho))
             .font_weight(FontWeight::BOLD)
             .text_color(rgb(tema.texto))
@@ -1824,10 +1830,8 @@ impl Farol {
 
     fn barra_animada(&self, indice: u64, fracao: f32, altura: f32) -> AnyElement {
         let tema = self.tema();
-        let id = ElementId::NamedInteger(
-            "barra-animada".into(),
-            self.geracao * 10_000 + self.tela.indice() * 1_000 + indice,
-        );
+        let id =
+            ElementId::NamedInteger("barra-animada".into(), self.tela.indice() * 1_000 + indice);
         div()
             .w_full()
             .with_animation(
@@ -1910,6 +1914,8 @@ impl Farol {
             div().into_any_element()
         };
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(5.0))
@@ -1924,6 +1930,8 @@ impl Farol {
                 div()
                     .id(SharedString::from(format!("campo-{campo:?}")))
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .rounded(px(12.0))
                     .border_1()
                     .border_color(rgb(if ativo { tema.azul } else { tema.borda }))
@@ -2105,12 +2113,10 @@ impl Farol {
         fracao: Option<f32>,
     ) -> AnyElement {
         let tema = self.tema();
-        let id = ElementId::NamedInteger(
-            "medidor".into(),
-            self.geracao * 10_000 + self.tela.indice() * 1_000 + indice,
-        );
+        let id = ElementId::NamedInteger("medidor".into(), self.tela.indice() * 1_000 + indice);
         div()
             .flex_1()
+            .min_w_0()
             .with_animation(
                 id,
                 Animation::new(Duration::from_millis(600 + indice * 90))
@@ -2120,64 +2126,61 @@ impl Farol {
                         Some(v) => format!("{:.0}{}", v * delta, sufixo),
                         None => "sem dados".to_string(),
                     };
-                    el.relative()
-                        .top(px((1.0 - delta) * 10.0))
-                        .opacity(delta)
-                        .child(
-                            div()
-                                .h(px(104.0))
-                                .bg(degrade(160.0, tema.cartao2, tema.cartao))
-                                .border_1()
-                                .border_color(rgb(tema.borda))
-                                .rounded(px(15.0))
-                                .shadow_lg()
-                                .p(px(13.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .hover(|s| {
-                                    s.bg(degrade(160.0, tema.hover, tema.cartao))
-                                        .border_color(rgb(tema.borda_hover))
-                                        .shadow_xl()
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(tema.suave))
-                                        .child(rotulo),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(25.0))
-                                        .font_weight(FontWeight::EXTRA_BOLD)
-                                        .text_color(rgb(tema.texto))
-                                        .child(numero),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(rgb(tema.suave))
-                                        .child(detalhe.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .mt(px(3.0))
-                                        .w_full()
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(rgb(tema.trilha))
-                                        .child(
-                                            div()
-                                                .w(gpui::relative(
-                                                    fracao.unwrap_or(0.0).clamp(0.0, 1.0) * delta,
-                                                ))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(degrade(90.0, tema.azul, tema.verde)),
-                                        ),
-                                ),
-                        )
+                    el.opacity(0.25 + 0.75 * delta).child(
+                        div()
+                            .h(px(104.0))
+                            .bg(degrade(160.0, tema.cartao2, tema.cartao))
+                            .border_1()
+                            .border_color(rgb(tema.borda))
+                            .rounded(px(15.0))
+                            .shadow_lg()
+                            .p(px(13.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .hover(|s| {
+                                s.bg(degrade(160.0, tema.hover, tema.cartao))
+                                    .border_color(rgb(tema.borda_hover))
+                                    .shadow_xl()
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(tema.suave))
+                                    .child(rotulo),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(25.0))
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_color(rgb(tema.texto))
+                                    .child(numero),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(tema.suave))
+                                    .child(detalhe.clone()),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(3.0))
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgb(tema.trilha))
+                                    .child(
+                                        div()
+                                            .w(gpui::relative(
+                                                fracao.unwrap_or(0.0).clamp(0.0, 1.0) * delta,
+                                            ))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(degrade(90.0, tema.azul, tema.verde)),
+                                    ),
+                            ),
+                    )
                 },
             )
             .into_any_element()
@@ -2364,7 +2367,7 @@ impl Farol {
             "painel-apps",
             0,
             1250,
-            div().flex_1().child(self.cartao(linhas)),
+            div().flex_1().min_w_0().child(self.cartao(linhas)),
         );
 
         let disks = dash["disks"].as_array().cloned().unwrap_or_default();
@@ -2412,9 +2415,11 @@ impl Farol {
             "painel-disco",
             0,
             1400,
-            div().flex_1().child(
+            div().flex_1().min_w_0().child(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .bg(degrade(140.0, tema.azul_claro, tema.cartao))
                     .border_1()
                     .border_color(rgb(tema.borda))
@@ -2425,11 +2430,7 @@ impl Farol {
                     .flex_col()
                     .gap(px(10.0))
                     .relative()
-                    .hover(|s| {
-                        s.border_color(rgb(tema.borda_hover))
-                            .shadow_xl()
-                            .top(px(-1.0))
-                    })
+                    .hover(|s| s.border_color(rgb(tema.borda_hover)).shadow_xl())
                     .children(disco_filhos),
             ),
         );
@@ -2509,6 +2510,8 @@ impl Farol {
             ));
         }
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -2611,6 +2614,9 @@ impl Farol {
                         .rounded(px(14.0))
                         .shadow_lg()
                         .p(px(13.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_normal()
                         .text_size(px(11.0))
                         .text_color(rgb(0xb7e4c7))
                         .child({
@@ -2628,6 +2634,8 @@ impl Farol {
             );
         }
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -2674,6 +2682,7 @@ impl Farol {
                         .gap(px(11.0))
                         .child(
                             div()
+                                .flex_none()
                                 .w(px(42.0))
                                 .h(px(42.0))
                                 .rounded(px(12.0))
@@ -2694,6 +2703,7 @@ impl Farol {
                         .child(
                             div()
                                 .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
@@ -2710,8 +2720,10 @@ impl Farol {
                     }
                     let cartao = div()
                         .id(SharedString::from(format!("raiz-{indice}")))
-                        .flex_1()
-                        .h(px(92.0))
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .h(px(80.0))
                         .bg(degrade(160.0, tema.cartao2, tema.cartao))
                         .border_1()
                         .border_color(rgb(if selecionado { tema.azul } else { tema.borda }))
@@ -2735,14 +2747,16 @@ impl Farol {
                         "raiz",
                         indice,
                         650 + indice * 100,
-                        div().flex_1().child(cartao),
+                        div().flex_1().min_w_0().child(cartao),
                     ));
                 }
                 if cartoes.len() == 1 {
-                    cartoes.push(div().flex_1().into_any_element());
+                    cartoes.push(div().flex_1().min_w_0().into_any_element());
                 }
                 fileiras.push(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .gap(px(11.0))
                         .children(cartoes)
@@ -2762,7 +2776,7 @@ impl Farol {
         let mut smb: Vec<AnyElement> = vec![
             self.texto_forte("Disco no Windows, por SMB", 16.0),
             self.texto_suave(
-                "Um toque mapeia o disco do servidor como letra do Windows e abre no Explorer, igual ao cliente oficial. Usa o endereço da conexão atual, rede local ou Tailscale.",
+                "Um toque mapeia o disco como letra do Windows e abre no Explorer, pela conexão atual, rede local ou Tailscale.",
                 13.0,
             ),
         ];
@@ -2879,6 +2893,7 @@ impl Farol {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .child(self.campo(cx, Campo::Caminho, "Pasta", "/DATA", false)),
                 )
                 .child(self.botao(
@@ -2906,7 +2921,7 @@ impl Farol {
                 .flex()
                 .items_end()
                 .gap(px(10.0))
-                .child(div().flex_1().child(self.campo(
+                .child(div().flex_1().min_w_0().child(self.campo(
                     cx,
                     Campo::Upload,
                     "Enviar arquivo do PC",
@@ -2949,6 +2964,7 @@ impl Farol {
                 .hover(|s| s.bg(rgb(tema.hover)).shadow_md())
                 .child(
                     div()
+                        .flex_none()
                         .w(px(36.0))
                         .h(px(36.0))
                         .rounded(px(10.0))
@@ -2968,6 +2984,7 @@ impl Farol {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .child(self.texto_forte(truncar(&nome, 42), 14.0))
@@ -3005,6 +3022,8 @@ impl Farol {
         filhos.push(self.entrada("arquivos-lista", 0, 1100, self.cartao(lista)));
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -3085,6 +3104,8 @@ impl Farol {
             linhas.push(self.entrada("atalho-linha", i as u64, 700 + i as u64 * 130, linha));
         }
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -3181,6 +3202,8 @@ impl Farol {
             12.0,
         ));
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -3274,7 +3297,12 @@ impl Render for Farol {
             Tela::Atalhos => self.tela_atalhos(cx),
             Tela::Ajustes => self.tela_ajustes(cx),
         };
-        let conteudo_animado = self.entrada("troca-tela", 0, 420, div().w_full().child(conteudo));
+        let conteudo_animado = self.entrada(
+            "troca-tela",
+            0,
+            260,
+            div().w_full().min_w_0().child(conteudo),
+        );
 
         let mut cabecalho = div().flex().items_center().justify_between().child(
             div()
@@ -3344,6 +3372,8 @@ impl Render for Farol {
                     550,
                     div()
                         .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
                         .bg(rgb(tema.verde_fundo))
                         .border_1()
                         .border_color(rgb(tema.verde))
@@ -3391,8 +3421,11 @@ impl Render for Farol {
         principal.push(
             div()
                 .id("conteudo-rolagem")
+                .w_full()
+                .min_w_0()
                 .flex_1()
                 .min_h_0()
+                .overflow_x_hidden()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .pr(px(4.0))
@@ -3540,7 +3573,9 @@ impl Render for Farol {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
+                    .overflow_hidden()
                     .relative()
                     .child(
                         div()
@@ -3576,6 +3611,8 @@ impl Render for Farol {
                     .child(
                         div()
                             .relative()
+                            .w_full()
+                            .min_w_0()
                             .h_full()
                             .flex()
                             .flex_col()

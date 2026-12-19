@@ -9,7 +9,10 @@ description = "Interface Windows do cliente ZimaOS, em Rust com GPUI"
 farol-core = { path = "../core" }
 serde_json = "1"
 raw-window-handle = "0.6"
-gpui = { version = "0.2", default-features = false, features = ["windows-manifest"] }
+# Sem a feature windows-manifest do GPUI: ela embute um segundo
+# manifesto e o link MSVC quebra com CVT1100 duplicado. O manifesto
+# único é o nosso, em manifest.xml pelo build.rs, nos dois alvos.
+gpui = { version = "0.2", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 tray-icon = "0.21"
