@@ -31,8 +31,9 @@ primeiro e caindo para o Tailscale sozinho. O RemoteID do app oficial
   manual e automático para a pasta BackupFotos no servidor.
 - Modo com dados de exemplo para ver as telas sem servidor.
 
-Ainda sem teste em aparelho real nem contra um servidor de verdade.
-A atualização pelo GitHub entra quando o repositório for criado.
+Testado em aparelho real contra um servidor ZimaOS de verdade, por rede
+local e pelo Tailscale. A atualização pelo GitHub já funciona a partir
+das releases deste repositório.
 
 ## Compilar
 
@@ -53,8 +54,10 @@ Sem Gradle, com SDK 34, JDK 17, NDK e os jars do Kotlin:
 
     ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.15 3
 
-O APK gerado aqui é assinado para depuração. Antes de qualquer
-release, trocar pela assinatura definitiva.
+O APK das releases ainda é assinado com a chave de depuração e o
+instalador do Windows ainda não tem assinatura, então o Android e o
+SmartScreen podem avisar na instalação. A assinatura definitiva entra
+antes da versão 1.0.
 
 ## Apoio
 
