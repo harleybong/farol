@@ -916,14 +916,26 @@ pub fn check_update(repo: &str) -> Result<Value, String> {
             }
         }
     }
-    Ok(json!({
+    Ok(update_response(
+        tag,
+        value["html_url"].as_str().unwrap_or(""),
+        apk_url,
+        windows_url,
+    ))
+}
+
+/// Monta a resposta da checagem de atualização. Contrato único dos
+/// dois lados: latest traz a etiqueta da release e newer diz se ela
+/// é mais nova que a versão atual.
+pub fn update_response(tag: &str, url: &str, apk_url: &str, windows_url: &str) -> Value {
+    json!({
         "configured": true,
         "latest": tag,
         "newer": version_is_newer(VERSION, tag),
-        "url": value["html_url"].as_str().unwrap_or(""),
+        "url": url,
         "apk_url": apk_url,
         "windows_url": windows_url
-    }))
+    })
 }
 
 /// Procura servidores ZimaOS na rede local do endereço informado,
@@ -1356,6 +1368,13 @@ mod tests {
         assert!(version_is_newer("0.1.0", "v0.2.0"));
         assert!(!version_is_newer("0.2.0", "0.1.9"));
         assert!(!version_is_newer("0.1.0", "0.1.0"));
+        let resposta = update_response("v99.0.0", "u", "a", "w");
+        assert_eq!(resposta["latest"], "v99.0.0");
+        assert_eq!(resposta["newer"], true);
+        assert_eq!(resposta["apk_url"], "a");
+        assert_eq!(resposta["windows_url"], "w");
+        let atual = update_response(VERSION, "", "", "");
+        assert_eq!(atual["newer"], false);
     }
 
     #[test]
