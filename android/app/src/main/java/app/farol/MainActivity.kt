@@ -1,0 +1,2258 @@
+package app.farol
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.CancellationSignal
+import android.provider.OpenableColumns
+import android.text.InputType
+import android.util.Base64
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
+
+/**
+ * Interface Android do Farol, em Kotlin com vistas do sistema, sem
+ * dependências de interface. O visual segue a prévia aprovada:
+ * fundo claro suave, cartões brancos arredondados, destaque azul
+ * esverdeado, medidores em grade, apps em cartões com ponto de
+ * estado e interruptor, arquivos com ícone colorido e barra
+ * inferior com destaque no item ativo. Toda a conversa com o
+ * servidor passa pelo núcleo Rust.
+ *
+ * Endereços e usuário ficam em SharedPreferences. A senha, quando o
+ * usuário pede para lembrar, fica cifrada com chave AES-GCM do
+ * Android Keystore, que nunca sai do aparelho. Tema escuro e
+ * desbloqueio por digital são opcionais e ficam guardados também.
+ */
+class MainActivity : Activity() {
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private val executorIcones = Executors.newCachedThreadPool()
+    private val cacheIcones = mutableMapOf<String, Bitmap>()
+    private val iconesAguardando = mutableMapOf<String, MutableList<(Bitmap) -> Unit>>()
+    private var sessionId: Long = 0
+    private var conectado = false
+    private var demo = false
+    private var caminho = "/DATA"
+    private var raizAtual = "/DATA"
+    private var escolhendoPasta = false
+    private var apps = JSONArray()
+    private var telaAtual = "Conectar"
+    private var energiaPendente: String? = null
+    private var tentativaReconectar = 0
+
+    // Marcador de renderização: cada abertura de tela ganha um
+    // número novo e a resposta assíncrona só desenha se ainda
+    // for a abertura vigente. Sem isso, abrir a mesma tela duas
+    // vezes seguidas fazia as duas respostas acrescentarem o
+    // conteúdo no mesmo contêiner, duplicando a tela.
+    private var renderizacaoAtual = 0
+
+    // Pilha do botão voltar: cada passo guarda a tela e a pasta
+    // de onde a pessoa veio, para voltar dentro do app em vez
+    // de fechar tudo.
+    private data class Passo(
+        val tela: String,
+        val caminho: String,
+        val raiz: String,
+        val escolhendo: Boolean
+    )
+    private val pilhaVoltar = mutableListOf<Passo>()
+    private var voltando = false
+
+    private fun registrarPasso() {
+        if (voltando || !conectado) return
+        val passo = Passo(telaAtual, caminho, raizAtual, escolhendoPasta)
+        if (pilhaVoltar.lastOrNull() != passo) pilhaVoltar.add(passo)
+        if (pilhaVoltar.size > 40) pilhaVoltar.removeAt(0)
+    }
+    private var backupRodando = false
+
+    private lateinit var prefs: SharedPreferences
+    private lateinit var raiz: LinearLayout
+    private lateinit var cabecalho: LinearLayout
+    private lateinit var tituloCabecalho: TextView
+    private lateinit var subtituloCabecalho: TextView
+    private lateinit var conteudo: LinearLayout
+    private lateinit var barra: LinearLayout
+    private lateinit var aviso: TextView
+    private lateinit var progresso: ProgressBar
+
+    // Paleta da prévia.
+    private val temaEscuro: Boolean
+        get() = prefs.getBoolean(CHAVE_TEMA, false)
+    private val corFundo: Int
+        get() = if (temaEscuro) Color.rgb(12, 20, 27) else Color.rgb(238, 242, 245)
+    private val corCartao: Int
+        get() = if (temaEscuro) Color.rgb(22, 34, 44) else Color.WHITE
+    private val corTexto: Int
+        get() = if (temaEscuro) Color.rgb(238, 246, 250) else Color.rgb(20, 33, 43)
+    private val corSuave: Int
+        get() = if (temaEscuro) Color.rgb(163, 183, 197) else Color.rgb(95, 116, 130)
+    private val corBorda: Int
+        get() = if (temaEscuro) Color.rgb(42, 61, 75) else Color.rgb(219, 228, 234)
+    private val corCampo: Int
+        get() = if (temaEscuro) Color.rgb(28, 43, 55) else Color.rgb(244, 248, 250)
+    private val corDestaque: Int = Color.rgb(11, 126, 164)
+    private val corVerde: Int = Color.rgb(10, 160, 110)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("farol", Context.MODE_PRIVATE)
+        configurarBordaABorda()
+        caminho = prefs.getString(CHAVE_PASTA, "")?.ifEmpty { "/DATA" } ?: "/DATA"
+        raizAtual = prefs.getString(CHAVE_RAIZ, "") ?: ""
+        if (raizAtual.isEmpty() ||
+            (caminho != raizAtual && !caminho.startsWith("$raizAtual/"))
+        ) {
+            // Sem pasta inicial guardada, ou guardada de outra
+            // árvore: a inicial passa a ser o primeiro trecho do
+            // caminho, para o voltar subir pasta por pasta.
+            raizAtual = "/" + caminho.trim('/').substringBefore('/')
+        }
+        escolhendoPasta = prefs.getString(CHAVE_PASTA, "").isNullOrEmpty()
+        sessionId = try {
+            RustCore.nativeCreate()
+        } catch (e: Throwable) {
+            // Inclui falha de carga da biblioteca, que chega como
+            // ExceptionInInitializerError e não como
+            // UnsatisfiedLinkError. Sem núcleo o app abre e avisa,
+            // em vez de fechar na abertura.
+            android.util.Log.e("Farol", "Núcleo Rust não carregou", e)
+            0
+        }
+
+        raiz = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // Respiro das barras do sistema e do recorte da câmera: o
+        // fundo cobre a tela toda, mas o conteúdo fica abaixo do
+        // relógio e acima da barra de navegação.
+        raiz.setOnApplyWindowInsetsListener { vista, insets ->
+            try {
+                aplicarInsets(vista, insets)
+            } catch (e: Throwable) {
+                android.util.Log.e("Farol", "Insets falharam", e)
+                insets
+            }
+        }
+        cabecalho = montarCabecalho()
+        aviso = TextView(this).apply {
+            textSize = 13f
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(dp(16), dp(4), dp(16), dp(8))
+            }
+        }
+        progresso = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            visibility = View.GONE
+            isIndeterminate = true
+            progressTintList = ColorStateList.valueOf(corDestaque)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(4)).apply {
+                setMargins(dp(16), 0, dp(16), dp(6))
+            }
+        }
+        val rolagem = ScrollView(this)
+        conteudo = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            // Espaço no fim para a barra flutuante não cobrir nada.
+            setPadding(dp(16), dp(8), dp(16), dp(108))
+        }
+        rolagem.addView(conteudo)
+        barra = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            elevation = dp(10).toFloat()
+            layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                setMargins(dp(16), 0, dp(16), dp(14))
+            }
+        }
+        val palco = FrameLayout(this)
+        palco.addView(rolagem, FrameLayout.LayoutParams(-1, -1))
+        palco.addView(barra)
+        raiz.addView(cabecalho)
+        raiz.addView(aviso)
+        raiz.addView(progresso)
+        raiz.addView(palco, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(raiz)
+        aplicarTema()
+        if (sessionId == 0L) {
+            mostrarAviso("O núcleo Rust não carregou neste aparelho. Reinstale o app.")
+        }
+
+        if (prefs.getBoolean(CHAVE_DIGITAL, false) && digitalDisponivel()) {
+            telaBloqueado()
+            pedirDigital()
+        } else {
+            tentarReconectar()
+        }
+    }
+
+    // Pasta mãe de um caminho, sem barra no fim. Devolve o
+    // próprio caminho quando já está na raiz do servidor.
+    private fun pastaMae(caminhoAtual: String): String {
+        val limpo = caminhoAtual.trimEnd('/')
+        if (limpo.isEmpty() || limpo == "/") return "/"
+        val mae = limpo.substringBeforeLast('/', "")
+        return mae.ifEmpty { "/" }
+    }
+
+    @Deprecated("Pilha própria do Farol")
+    override fun onBackPressed() {
+        // Ordem do voltar nos Arquivos: primeiro sobe uma pasta
+        // por vez até a pasta inicial, depois volta para o
+        // seletor de pastas, e só então usa a pilha de telas.
+        // Antes, quando a pasta inicial guardada vinha igual à
+        // pasta atual, por exemplo ao reabrir o app já dentro de
+        // uma subpasta, o voltar caía direto na pilha e ia para
+        // outra aba.
+        if (conectado && telaAtual == "Arquivos" && !escolhendoPasta) {
+            val atual = caminho.trimEnd('/').ifEmpty { "/" }
+            val inicial = raizAtual.trimEnd('/').ifEmpty { "/" }
+            if (atual != inicial && atual.startsWith("$inicial/")) {
+                caminho = pastaMae(atual)
+                guardarPasta()
+                telaArquivos()
+                return
+            }
+            if (atual != inicial) {
+                // Pasta inicial guardada não é mãe da atual: sobe
+                // pela pasta mãe mesmo assim, até a raiz.
+                val mae = pastaMae(atual)
+                if (mae != atual) {
+                    caminho = mae
+                    if (!caminho.startsWith("$inicial/") && caminho != inicial) {
+                        raizAtual = caminho
+                    }
+                    guardarPasta()
+                    telaArquivos()
+                    return
+                }
+            }
+            // Na pasta inicial, voltar abre o seletor de pastas.
+            escolhendoPasta = true
+            telaPastas()
+            return
+        }
+        val passo = pilhaVoltar.removeLastOrNull()
+        if (passo == null) {
+            super.onBackPressed()
+            return
+        }
+        voltando = true
+        caminho = passo.caminho
+        raizAtual = passo.raiz
+        escolhendoPasta = passo.escolhendo
+        guardarPasta()
+        when (passo.tela) {
+            "Painel" -> telaPainel()
+            "Apps" -> telaApps()
+            "Arquivos" -> telaArquivos()
+            "Atalhos" -> telaAtalhos()
+            "Ajustes" -> telaAjustes()
+            else -> telaConectar()
+        }
+        voltando = false
+    }
+
+    override fun onDestroy() {
+        if (sessionId != 0L) RustCore.nativeDestroy(sessionId)
+        executor.shutdown()
+        executorIcones.shutdown()
+        super.onDestroy()
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PEDIDO_ARQUIVO || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        enviarArquivo(uri)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != PEDIDO_FOTOS && requestCode != PEDIDO_FOTOS_AUTO) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            if (requestCode == PEDIDO_FOTOS_AUTO) {
+                ligarBackupAutomatico()
+            } else {
+                rodarBackupFotos()
+            }
+        } else {
+            if (requestCode == PEDIDO_FOTOS_AUTO) {
+                prefs.edit().putBoolean(BackupAutomatico.CHAVE_ATIVO, false).apply()
+                telaAjustes()
+            }
+            mostrarAviso("Sem permissão para ler as fotos, o backup não rodou.")
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    // Peças visuais da prévia.
+
+    private fun fundoArredondado(cor: Int, raio: Int, borda: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(raio).toFloat()
+            setColor(cor)
+            if (borda != null) setStroke(dp(1), borda)
+        }
+
+    private fun fundoGradiente(): GradientDrawable =
+        GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(corDestaque, corVerde)
+        ).apply { cornerRadius = dp(13).toFloat() }
+
+    // Desenho de borda a borda: sem pedir isso, o Android pinta a
+    // faixa da barra de status de preto a partir do notch. Aqui as
+    // barras ficam transparentes sobre o fundo do app e só os
+    // ícones mudam conforme o tema, escuros no claro e claros no
+    // escuro, para continuarem legíveis.
+    private fun aplicarInsets(vista: View, insets: WindowInsets): WindowInsets {
+            val topo: Int
+            val baixo: Int
+            val esquerda: Int
+            val direita: Int
+            if (Build.VERSION.SDK_INT >= 30) {
+                val barras = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                topo = barras.top
+                baixo = barras.bottom
+                esquerda = barras.left
+                direita = barras.right
+            } else {
+                @Suppress("DEPRECATION")
+                topo = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                baixo = insets.systemWindowInsetBottom
+                @Suppress("DEPRECATION")
+                esquerda = insets.systemWindowInsetLeft
+                @Suppress("DEPRECATION")
+                direita = insets.systemWindowInsetRight
+            }
+            vista.setPadding(esquerda, topo, direita, baixo)
+            return insets
+    }
+
+    private fun configurarBordaABorda() {
+        try {
+            configurarBordaABordaInterno()
+        } catch (e: Throwable) {
+            android.util.Log.e("Farol", "Borda a borda falhou", e)
+        }
+    }
+
+    private fun configurarBordaABordaInterno() {
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.attributes.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+        atualizarBarrasSistema()
+    }
+
+    private fun atualizarBarrasSistema() {
+        try {
+            atualizarBarrasSistemaInterno()
+        } catch (e: Throwable) {
+            android.util.Log.e("Farol", "Barras do sistema falharam", e)
+        }
+    }
+
+    private fun atualizarBarrasSistemaInterno() {
+        val iconesEscuros = !temaEscuro
+        if (Build.VERSION.SDK_INT >= 30) {
+            val aparencia = if (iconesEscuros) {
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            } else {
+                0
+            }
+            window.insetsController?.setSystemBarsAppearance(
+                aparencia,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            var flags = window.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
+            flags = if (iconesEscuros) {
+                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            } else {
+                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and
+                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+            }
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = flags
+        }
+    }
+
+    private fun montarCabecalho(): LinearLayout {
+        val linha = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(8))
+        }
+        linha.addView(TextView(this).apply {
+            text = "F"
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = fundoGradiente()
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+        })
+        val textos = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(11), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        tituloCabecalho = TextView(this).apply {
+            text = "Farol"
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        subtituloCabecalho = TextView(this).apply {
+            text = "Cliente independente para o seu servidor"
+            textSize = 12f
+        }
+        textos.addView(tituloCabecalho)
+        textos.addView(subtituloCabecalho)
+        linha.addView(textos)
+        linha.addView(botaoPequeno("Tema") {
+            prefs.edit().putBoolean(CHAVE_TEMA, !temaEscuro).apply()
+            aplicarTema()
+            abrir(telaAtual)
+        })
+        return linha
+    }
+
+    private fun atualizarCabecalho(titulo: String, subtitulo: String) {
+        tituloCabecalho.text = titulo
+        subtituloCabecalho.text = subtitulo
+        tituloCabecalho.setTextColor(corTexto)
+        subtituloCabecalho.setTextColor(corSuave)
+    }
+
+    private fun aplicarTema() {
+        raiz.setBackgroundColor(corFundo)
+        atualizarBarrasSistema()
+        aviso.setTextColor(corTexto)
+        aviso.background = fundoArredondado(
+            if (temaEscuro) Color.rgb(38, 52, 40) else Color.rgb(231, 246, 238),
+            14,
+            if (temaEscuro) Color.rgb(58, 92, 70) else Color.rgb(178, 226, 200)
+        )
+        barra.background = fundoArredondado(corCartao, 26, corBorda)
+        atualizarBarra()
+    }
+
+    private fun atualizarBarra() {
+        barra.removeAllViews()
+        listOf("Painel", "Apps", "Arquivos", "Atalhos", "Ajustes").forEach { rotulo ->
+            val ativo = rotulo == telaAtual
+            barra.addView(Button(this).apply {
+                text = rotulo
+                textSize = 11f
+                isAllCaps = false
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (ativo) corDestaque else corSuave)
+                background = if (ativo) {
+                    fundoArredondado(
+                        if (temaEscuro) Color.rgb(18, 48, 62) else Color.rgb(224, 240, 247), 999
+                    )
+                } else {
+                    fundoArredondado(Color.TRANSPARENT, 999)
+                }
+                stateListAnimator = null
+                layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                }
+                setOnClickListener { abrir(rotulo) }
+            })
+        }
+    }
+
+    private fun cartao(): LinearLayout {
+        val cartao = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = fundoArredondado(corCartao, 18, corBorda)
+            elevation = dp(1).toFloat()
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, 0, 0, dp(12))
+            }
+        }
+        conteudo.addView(cartao)
+        return cartao
+    }
+
+    private fun rotulo(texto: String, pai: LinearLayout = conteudo): TextView {
+        val vista = TextView(this).apply {
+            text = texto
+            textSize = 14f
+            setTextColor(corTexto)
+            setPadding(0, dp(3), 0, dp(3))
+        }
+        pai.addView(vista)
+        return vista
+    }
+
+    private fun rotuloSuave(texto: String, pai: LinearLayout = conteudo): TextView {
+        val vista = TextView(this).apply {
+            text = texto
+            textSize = 12.5f
+            setTextColor(corSuave)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        pai.addView(vista)
+        return vista
+    }
+
+    private fun rotuloForte(texto: String, pai: LinearLayout = conteudo): TextView {
+        val vista = TextView(this).apply {
+            text = texto
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corTexto)
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        pai.addView(vista)
+        return vista
+    }
+
+    private fun selo(texto: String) {
+        conteudo.addView(TextView(this).apply {
+            text = texto
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(180, 83, 9))
+            background = fundoArredondado(Color.TRANSPARENT, 99, Color.rgb(217, 119, 6))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                setMargins(0, dp(2), 0, dp(11))
+            }
+        })
+    }
+
+    /**
+     * Campo com fundo suave, borda clara e altura normal, bem
+     * visível no tema claro e no escuro. Rótulo curto logo acima.
+     */
+    private fun campo(
+        rotulo: String,
+        pai: LinearLayout,
+        senha: Boolean = false,
+        dica: String = ""
+    ): EditText {
+        pai.addView(TextView(this).apply {
+            text = rotulo
+            textSize = 12f
+            setTextColor(corSuave)
+            setPadding(dp(2), dp(7), 0, dp(5))
+        })
+        val campo = EditText(this).apply {
+            textSize = 15f
+            setTextColor(corTexto)
+            setHintTextColor(corSuave)
+            hint = dica
+            background = fundoArredondado(corCampo, 13, corBorda)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            isSingleLine = true
+            if (senha) inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, 0, 0, dp(6))
+            }
+        }
+        pai.addView(campo)
+        return campo
+    }
+
+    private fun botaoPrincipal(
+        rotulo: String,
+        pai: LinearLayout = conteudo,
+        acao: () -> Unit
+    ): Button {
+        val botao = Button(this).apply {
+            text = rotulo
+            textSize = 15f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = fundoArredondado(corDestaque, 15)
+            stateListAnimator = null
+            setPadding(dp(10), dp(14), dp(10), dp(14))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, dp(9), 0, dp(2))
+            }
+            setOnClickListener { acao() }
+        }
+        pai.addView(botao)
+        return botao
+    }
+
+    private fun botaoSecundario(
+        rotulo: String,
+        pai: LinearLayout = conteudo,
+        acao: () -> Unit
+    ): Button {
+        val botao = Button(this).apply {
+            text = rotulo
+            textSize = 14.5f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corTexto)
+            background = fundoArredondado(Color.TRANSPARENT, 13, corBorda)
+            stateListAnimator = null
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, dp(9), 0, dp(2))
+            }
+            setOnClickListener { acao() }
+        }
+        pai.addView(botao)
+        return botao
+    }
+
+    private fun botaoPequeno(rotulo: String, acao: () -> Unit): Button =
+        Button(this).apply {
+            text = rotulo
+            textSize = 12f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corTexto)
+            background = fundoArredondado(Color.TRANSPARENT, 12, corBorda)
+            stateListAnimator = null
+            setPadding(dp(9), dp(7), dp(9), dp(7))
+            layoutParams = LinearLayout.LayoutParams(-2, -2)
+            setOnClickListener { acao() }
+        }
+
+    private fun linha(pai: LinearLayout, divisor: Boolean = true): LinearLayout {
+        val linha = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(11), 0, dp(11))
+        }
+        pai.addView(linha)
+        if (divisor) {
+            pai.addView(View(this).apply {
+                setBackgroundColor(corBorda)
+                layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+            })
+        }
+        return linha
+    }
+
+    private fun iconeColorido(letra: String, cor: Int): TextView =
+        TextView(this).apply {
+            text = letra
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = fundoArredondado(cor, 13)
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                setMargins(0, 0, dp(11), 0)
+            }
+        }
+
+
+    /**
+     * Ícone real do app, baixado em segundo plano e guardado em
+     * memória. Enquanto baixa, e se não houver ícone ou a busca
+     * falhar, fica a letra colorida da prévia.
+     */
+    private fun iconeApp(app: JSONObject?, letra: String, cor: Int): FrameLayout {
+        val caixa = FrameLayout(this).apply {
+            background = fundoArredondado(cor, 13)
+            clipToOutline = true
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(13).toFloat())
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+                setMargins(0, 0, dp(11), 0)
+            }
+        }
+        val letraView = TextView(this).apply {
+            text = letra
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        caixa.addView(letraView)
+        val urlBruta = app?.optString("icon_url")?.trim().orEmpty()
+        if (urlBruta.isEmpty() || urlBruta == "null") return caixa
+        val url = if (urlBruta.startsWith("http://") || urlBruta.startsWith("https://")) {
+            urlBruta
+        } else {
+            val web = app?.optString("web_url").orEmpty()
+            val origem = try {
+                val uri = Uri.parse(web)
+                if (uri.scheme != null && uri.host != null) {
+                    "${uri.scheme}://${uri.host}" +
+                        if (uri.port > 0) ":${uri.port}" else ""
+                } else {
+                    ""
+                }
+            } catch (e: Exception) {
+                ""
+            }
+            if (origem.isEmpty()) return caixa
+            origem + if (urlBruta.startsWith("/")) urlBruta else "/$urlBruta"
+        }
+        val imagem = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(-1, -1)
+        }
+        caixa.addView(imagem)
+        fun mostrar(bitmap: Bitmap) {
+            imagem.setImageBitmap(bitmap)
+            imagem.visibility = View.VISIBLE
+            letraView.visibility = View.GONE
+            caixa.background = fundoArredondado(corCampo, 13)
+        }
+        cacheIcones[url]?.let {
+            mostrar(it)
+            return caixa
+        }
+        val aguardando = iconesAguardando[url]
+        if (aguardando != null) {
+            aguardando.add { mostrar(it) }
+            return caixa
+        }
+        iconesAguardando[url] = mutableListOf({ mostrar(it) })
+        executorIcones.execute {
+            var bitmap: Bitmap? = null
+            try {
+                val conexao = URL(url).openConnection() as HttpURLConnection
+                conexao.connectTimeout = 5000
+                conexao.readTimeout = 5000
+                conexao.instanceFollowRedirects = true
+                conexao.inputStream.use { entrada ->
+                    bitmap = BitmapFactory.decodeStream(entrada)
+                }
+            } catch (e: Exception) {
+                bitmap = null
+            }
+            val baixado = bitmap
+            runOnUiThread {
+                val esperando = iconesAguardando.remove(url).orEmpty()
+                if (baixado != null) {
+                    cacheIcones[url] = baixado
+                    esperando.forEach { it(baixado) }
+                }
+            }
+        }
+        return caixa
+    }
+
+    private fun pontoEstado(ligado: Boolean): View = View(this).apply {
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (ligado) corVerde else Color.rgb(220, 38, 38))
+        }
+        layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
+            setMargins(dp(4), 0, dp(10), 0)
+        }
+    }
+
+    private fun textosDaLinha(
+        pai: LinearLayout,
+        titulo: String,
+        subtitulo: String
+    ) {
+        val textos = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        textos.addView(TextView(this).apply {
+            text = titulo
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corTexto)
+        })
+        if (subtitulo.isNotEmpty()) {
+            textos.addView(TextView(this).apply {
+                text = subtitulo
+                textSize = 12.5f
+                setTextColor(corSuave)
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+        pai.addView(textos)
+    }
+
+    private fun interruptor(
+        ligado: Boolean,
+        aoMudar: (Boolean) -> Unit
+    ): Switch = Switch(this).apply {
+        isChecked = ligado
+        showText = false
+        thumbTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(Color.WHITE, Color.WHITE)
+        )
+        trackTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+            intArrayOf(corVerde, if (temaEscuro) Color.rgb(58, 76, 90) else Color.rgb(203, 216, 226))
+        )
+        setOnCheckedChangeListener { _, marcado -> aoMudar(marcado) }
+    }
+
+    private fun mostrarAviso(mensagem: String) {
+        aviso.text = mensagem
+        aviso.visibility = if (mensagem.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    /** Roda um comando no núcleo fora da tela e entrega o JSON. */
+    private fun comando(
+        cmd: JSONObject,
+        aoFalhar: ((String) -> Unit)? = null,
+        aoResponder: (JSONObject) -> Unit
+    ) {
+        if (sessionId == 0L) {
+            val mensagem = "O núcleo Rust não carregou neste aparelho."
+            if (aoFalhar != null) aoFalhar(mensagem) else mostrarAviso(mensagem)
+            return
+        }
+        progresso.visibility = View.VISIBLE
+        mostrarAviso("")
+        executor.execute {
+            val raw = try {
+                RustCore.nativeCommand(sessionId, cmd.toString())
+            } catch (e: Throwable) {
+                android.util.Log.e("Farol", "Comando do núcleo falhou", e)
+                runOnUiThread {
+                    progresso.visibility = View.GONE
+                    val mensagem = "O núcleo falhou ao responder. Tente de novo."
+                    if (aoFalhar != null) aoFalhar(mensagem) else mostrarAviso(mensagem)
+                }
+                return@execute
+            }
+            val resp = try {
+                JSONObject(raw ?: "{}")
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", "Resposta ilegível do núcleo.")
+            }
+            runOnUiThread {
+                progresso.visibility = View.GONE
+                try {
+                    if (resp.optBoolean("ok")) {
+                        aoResponder(resp.optJSONObject("data") ?: JSONObject())
+                    } else {
+                        val mensagem = resp.optString("error", "Algo deu errado.")
+                        if (aoFalhar != null) aoFalhar(mensagem) else mostrarAviso(mensagem)
+                    }
+                } catch (e: Throwable) {
+                    android.util.Log.e("Farol", "Desenho da resposta falhou", e)
+                    mostrarAviso("Algo deu errado ao mostrar a resposta. Tente de novo.")
+                }
+            }
+        }
+    }
+
+    /**
+     * Comando síncrono no núcleo, para uso dentro do executor em
+     * tarefas longas como o backup de fotos. Devolve o objeto data
+     * ou lança exceção com a mensagem de erro do núcleo.
+     */
+    private fun comandoSync(cmd: JSONObject): JSONObject {
+        val raw = RustCore.nativeCommand(sessionId, cmd.toString())
+        val resp = try {
+            JSONObject(raw ?: "{}")
+        } catch (e: Exception) {
+            throw IllegalStateException("Resposta ilegível do núcleo.")
+        }
+        if (!resp.optBoolean("ok")) {
+            throw IllegalStateException(resp.optString("error", "Algo deu errado."))
+        }
+        return resp.optJSONObject("data") ?: JSONObject()
+    }
+
+    private fun abrir(rotulo: String) {
+        if (conectado && rotulo != telaAtual) registrarPasso()
+        when (rotulo) {
+            "Painel" -> telaPainel()
+            "Apps" -> telaApps()
+            "Arquivos" -> telaArquivos()
+            "Atalhos" -> telaAtalhos()
+            "Ajustes" -> telaAjustes()
+            else -> telaConectar()
+        }
+    }
+
+    private fun entrou(exemplo: Boolean) {
+        if (!exemplo) {
+            prefs.edit().putBoolean(CHAVE_SAIU, false).apply()
+        }
+        conectado = true
+        demo = exemplo
+        barra.visibility = View.VISIBLE
+        telaPainel()
+    }
+
+    // Senha guardada: mora no CofreSenha, compartilhado com o
+    // backup automático em segundo plano.
+
+    private fun guardarSenha(senha: String) {
+        if (!CofreSenha.guardar(prefs, senha)) {
+            mostrarAviso("Não deu para guardar a senha neste aparelho.")
+        }
+    }
+
+    private fun senhaGuardada(): String = CofreSenha.ler(prefs)
+
+    private fun apagarSenhaGuardada() {
+        CofreSenha.apagar(prefs)
+    }
+
+    // Desbloqueio por digital com o BiometricPrompt da plataforma.
+
+    private fun digitalDisponivel(): Boolean {
+        if (Build.VERSION.SDK_INT < 28) return false
+        val gerente = getSystemService(BiometricManager::class.java) ?: return false
+        return gerente.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    private fun telaBloqueado() {
+        renderizacaoAtual += 1
+        telaAtual = "Bloqueado"
+        atualizarCabecalho("Farol", "Desbloqueio por digital")
+        conteudo.removeAllViews()
+        val cartao = cartao()
+        rotuloForte("Confirme sua digital", cartao)
+        rotuloSuave("Use sua digital para abrir o app.", cartao)
+        botaoPrincipal("Usar a digital", cartao) { pedirDigital() }
+    }
+
+    private fun pedirDigital() {
+        if (Build.VERSION.SDK_INT < 28) {
+            tentarReconectar()
+            return
+        }
+        val prompt = BiometricPrompt.Builder(this)
+            .setTitle("Desbloquear o Farol")
+            .setSubtitle("Use sua digital para continuar")
+            .setNegativeButton("Cancelar", mainExecutor) { _, _ ->
+                mostrarAviso("Desbloqueio cancelado.")
+            }
+            .build()
+        try {
+            prompt.authenticate(
+            CancellationSignal(), mainExecutor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(
+                    result: BiometricPrompt.AuthenticationResult?
+                ) {
+                    mostrarAviso("")
+                    if (conectado) abrir(telaAtual) else tentarReconectar()
+                }
+
+                override fun onAuthenticationError(codigo: Int, mensagem: CharSequence?) {
+                    mostrarAviso("Não deu para desbloquear: $mensagem")
+                }
+
+                override fun onAuthenticationFailed() {
+                    mostrarAviso("Digital não reconhecida, tente de novo.")
+                }
+            }
+            )
+        } catch (e: Throwable) {
+            android.util.Log.e("Farol", "Digital falhou ao abrir", e)
+            mostrarAviso("Não deu para abrir a digital. Toque em Usar a digital para tentar de novo.")
+        }
+    }
+
+    /**
+     * Reconecta sozinho no último servidor conectado, se o
+     * interruptor dos Ajustes estiver ligado, a pessoa não tiver
+     * saído da conta e houver endereço, usuário e senha guardada.
+     * O núcleo tenta a rede local primeiro e cai para o Tailscale.
+     * Sem dados guardados, abre a tela de conectar em silêncio.
+     * Se a tentativa falhar, cai para a tela de conectar com aviso.
+     */
+    private fun tentarReconectar() {
+        val local = prefs.getString(CHAVE_LOCAL, "") ?: ""
+        val tailscale = prefs.getString(CHAVE_TAILSCALE, "") ?: ""
+        val usuario = prefs.getString(CHAVE_USUARIO, "") ?: ""
+        val senha = senhaGuardada()
+        val podeReconectar = prefs.getBoolean(CHAVE_RECONECTAR, true) &&
+            !prefs.getBoolean(CHAVE_SAIU, false) &&
+            (local.isNotBlank() || tailscale.isNotBlank()) &&
+            usuario.isNotBlank() && senha.isNotEmpty()
+        if (!podeReconectar) {
+            telaConectar()
+            return
+        }
+        val tentativa = ++tentativaReconectar
+        renderizacaoAtual += 1
+        telaAtual = "Conectando"
+        atualizarCabecalho("Conectar", "Reconectando ao último servidor")
+        atualizarBarra()
+        conteudo.removeAllViews()
+        val cartao = cartao()
+        rotuloForte("Conectando...", cartao)
+        rotuloSuave(
+            "Tentando a rede local primeiro e o Tailscale depois, " +
+                "com o endereço, o usuário e a senha guardados.",
+            cartao
+        )
+        botaoSecundario("Conectar manualmente", cartao) {
+            tentativaReconectar++
+            telaConectar()
+        }
+        val cmd = JSONObject()
+            .put("cmd", "login")
+            .put("local_addr", local)
+            .put("tailscale_addr", tailscale)
+            .put("username", usuario)
+            .put("password", senha)
+        comando(
+            cmd,
+            aoFalhar = { mensagem ->
+                if (tentativa == tentativaReconectar) {
+                    telaConectar()
+                    mostrarAviso(
+                        "Não deu para reconectar automaticamente. " +
+                            mensagem +
+                            " Confira os dados e toque em Entrar."
+                    )
+                }
+            }
+        ) {
+            if (tentativa == tentativaReconectar) entrou(exemplo = false)
+        }
+    }
+
+    private fun telaConectar() {
+        renderizacaoAtual += 1
+        telaAtual = "Conectar"
+        atualizarCabecalho("Conectar", "Cliente independente para o seu servidor")
+        atualizarBarra()
+        conteudo.removeAllViews()
+        val cartao = cartao()
+        rotuloForte("Como quer conectar?", cartao)
+        rotuloSuave(
+            "Em casa pela rede local, fora de casa pelo Tailscale. " +
+                "O app tenta o endereço local primeiro e cai para o Tailscale sozinho.",
+            cartao
+        )
+        var enderecoLocal = prefs.getString(CHAVE_LOCAL, "") ?: ""
+        var enderecoTailscale = prefs.getString(CHAVE_TAILSCALE, "") ?: ""
+        var mostrandoLocal = true
+        val seg = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = fundoArredondado(
+                if (temaEscuro) Color.rgb(28, 43, 55) else Color.rgb(226, 234, 240), 14
+            )
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, dp(10), 0, dp(4))
+            }
+        }
+        lateinit var endereco: EditText
+        lateinit var botaoLocal: Button
+        lateinit var botaoTailscale: Button
+        fun pintarSeg() {
+            listOf(botaoLocal to mostrandoLocal, botaoTailscale to !mostrandoLocal)
+                .forEach { (botao, ativo) ->
+                    botao.background = fundoArredondado(
+                        if (ativo) corCartao else Color.TRANSPARENT, 10
+                    )
+                    botao.setTextColor(if (ativo) corTexto else corSuave)
+                }
+        }
+        fun botaoSeg(rotulo: String, local: Boolean): Button = Button(this).apply {
+            text = rotulo
+            textSize = 13.5f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            stateListAnimator = null
+            setPadding(dp(6), dp(9), dp(6), dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setOnClickListener {
+                if (mostrandoLocal == local) return@setOnClickListener
+                if (mostrandoLocal) {
+                    enderecoLocal = endereco.text.toString()
+                } else {
+                    enderecoTailscale = endereco.text.toString()
+                }
+                mostrandoLocal = local
+                endereco.setText(if (local) enderecoLocal else enderecoTailscale)
+                endereco.hint = if (local) "192.168.1.10" else "servidor.exemplo.ts.net"
+                pintarSeg()
+            }
+        }
+        botaoLocal = botaoSeg("Rede local", true)
+        botaoTailscale = botaoSeg("Tailscale", false)
+        seg.addView(botaoLocal)
+        seg.addView(botaoTailscale)
+        cartao.addView(seg)
+        endereco = campo("Endereço do servidor", cartao, dica = "192.168.1.10")
+        endereco.setText(enderecoLocal)
+        pintarSeg()
+        fun guardarEnderecos() {
+            if (mostrandoLocal) {
+                enderecoLocal = endereco.text.toString()
+            } else {
+                enderecoTailscale = endereco.text.toString()
+            }
+        }
+        val usuario = campo("Usuário", cartao)
+        usuario.setText(prefs.getString(CHAVE_USUARIO, ""))
+        val senha = campo("Senha", cartao, senha = true)
+        val lembrar = prefs.getBoolean(CHAVE_LEMBRAR, false)
+        if (lembrar) senha.setText(senhaGuardada())
+        var lembrarSenha = lembrar
+        val linhaLembrar = linha(cartao, divisor = false)
+        textosDaLinha(
+            linhaLembrar,
+            "Lembrar a senha neste aparelho",
+            "Guardada cifrada no cofre do Android"
+        )
+        linhaLembrar.addView(interruptor(lembrar) { marcado ->
+            lembrarSenha = marcado
+            if (!marcado) apagarSenhaGuardada()
+        })
+        botaoPrincipal("Entrar", cartao) {
+            val senhaDigitada = senha.text.toString()
+            guardarEnderecos()
+            prefs.edit()
+                .putString(CHAVE_LOCAL, enderecoLocal)
+                .putString(CHAVE_TAILSCALE, enderecoTailscale)
+                .putString(CHAVE_USUARIO, usuario.text.toString())
+                .putBoolean(CHAVE_LEMBRAR, lembrarSenha)
+                .apply()
+            if (lembrarSenha) guardarSenha(senhaDigitada) else apagarSenhaGuardada()
+            val cmd = JSONObject()
+                .put("cmd", "login")
+                .put("local_addr", enderecoLocal)
+                .put("tailscale_addr", enderecoTailscale)
+                .put("username", usuario.text.toString())
+                .put("password", senhaDigitada)
+            if (!lembrarSenha) senha.text.clear()
+            comando(cmd) { entrou(exemplo = false) }
+        }
+        botaoSecundario("Procurar na rede local", cartao) {
+            guardarEnderecos()
+            val dica = enderecoLocal.trim().ifEmpty { "192.168.1.1" }
+            comando(
+                JSONObject().put("cmd", "discover").put("hint", dica)
+            ) { dados ->
+                val achados = dados.optJSONArray("items") ?: JSONArray()
+                if (achados.length() > 0) {
+                    val achado = achados.optString(0)
+                    enderecoLocal = achado
+                    if (mostrandoLocal) endereco.setText(achado)
+                    mostrarAviso("Servidor encontrado na rede local: $achado")
+                } else {
+                    mostrarAviso(
+                        "Nenhum servidor encontrado na rede local. " +
+                            "Confira se o aparelho está no mesmo wifi de casa."
+                    )
+                }
+            }
+            mostrarAviso("Procurando o servidor na rede local...")
+        }
+        botaoSecundario("Ver com dados de exemplo", cartao) {
+            comando(JSONObject().put("cmd", "demo")) { entrou(exemplo = true) }
+        }
+        rotuloSuave("A senha fica guardada de forma segura no celular.", cartao)
+    }
+
+    private fun numeroOuNulo(dados: JSONObject, chave: String): Double? {
+        if (!dados.has(chave) || dados.isNull(chave)) return null
+        val valor = dados.optDouble(chave, Double.NaN)
+        return if (valor.isNaN() || valor.isInfinite()) null else valor
+    }
+
+    private fun gb(bytes: Double?): String =
+        if (bytes == null || bytes.isNaN() || bytes.isInfinite()) {
+            "sem dados"
+        } else {
+            String.format("%.1f GB", bytes / 1_000_000_000.0).replace('.', ',')
+        }
+
+    private fun medidor(
+        pai: LinearLayout,
+        nome: String,
+        valor: String,
+        fracao: Float?,
+        detalhe: String
+    ) {
+        val cartao = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = fundoArredondado(corCartao, 18, corBorda)
+            elevation = dp(1).toFloat()
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        cartao.addView(TextView(this).apply {
+            text = nome.uppercase()
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corSuave)
+        })
+        cartao.addView(TextView(this).apply {
+            text = valor
+            textSize = 23f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corTexto)
+            setPadding(0, dp(3), 0, dp(5))
+        })
+        if (fracao != null) {
+            cartao.addView(ProgressBar(
+                this, null, android.R.attr.progressBarStyleHorizontal
+            ).apply {
+                max = 100
+                progress = (fracao.coerceIn(0f, 1f) * 100).toInt()
+                progressTintList = ColorStateList.valueOf(corDestaque)
+                progressBackgroundTintList = ColorStateList.valueOf(
+                    if (temaEscuro) Color.rgb(35, 52, 66) else Color.rgb(226, 234, 240)
+                )
+                layoutParams = LinearLayout.LayoutParams(-1, dp(7))
+            })
+        }
+        if (detalhe.isNotEmpty()) {
+            cartao.addView(TextView(this).apply {
+                text = detalhe
+                textSize = 12f
+                setTextColor(corSuave)
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
+        pai.addView(cartao)
+    }
+
+    private fun gradeMedidores(
+        a: (LinearLayout) -> Unit,
+        b: (LinearLayout) -> Unit
+    ) {
+        val grade = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, 0, 0, dp(10))
+            }
+        }
+        a(grade)
+        grade.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(10), 1)
+        })
+        b(grade)
+        conteudo.addView(grade)
+    }
+
+    /**
+     * Reiniciar e desligar o servidor com confirmação em dois
+     * toques: o primeiro toque arma o botão e avisa, o segundo
+     * manda o comando power ao núcleo. Trocar de tela desarma.
+     */
+    private fun botaoEnergia(pai: LinearLayout, rotulo: String, acao: String) {
+        val botao = Button(this).apply {
+            text = rotulo
+            textSize = 13.5f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corTexto)
+            background = fundoArredondado(corCartao, 14, corBorda)
+            stateListAnimator = null
+            minHeight = dp(50)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        botao.setOnClickListener {
+            if (energiaPendente != acao) {
+                energiaPendente = acao
+                botao.text = "Confirmar: $rotulo"
+                mostrarAviso(
+                    if (acao == "restart") {
+                        "Reiniciar derruba os apps por alguns minutos. Toque de novo para confirmar."
+                    } else {
+                        "Desligar para o servidor até alguém ligar de novo. Toque de novo para confirmar."
+                    }
+                )
+                return@setOnClickListener
+            }
+            energiaPendente = null
+            botao.text = rotulo
+            comando(JSONObject().put("cmd", "power").put("action", acao)) { dados ->
+                mostrarAviso(
+                    dados.optString("message").ifEmpty {
+                        if (acao == "restart") "Servidor reiniciando."
+                        else "Servidor desligando."
+                    }
+                )
+            }
+        }
+        pai.addView(botao)
+    }
+
+    private fun telaPainel() {
+        renderizacaoAtual += 1
+        telaAtual = "Painel"
+        energiaPendente = null
+        atualizarCabecalho(
+            "Painel",
+            if (demo) "Dados de exemplo" else "Servidor conectado"
+        )
+        atualizarBarra()
+        conteudo.removeAllViews()
+        if (demo) selo("Dados de exemplo")
+        val renderizacao = renderizacaoAtual
+        comando(JSONObject().put("cmd", "dashboard")) { dados ->
+            if (renderizacao != renderizacaoAtual) return@comando
+            val nomeServidor = dados.optString("server_name").trim()
+                .ifEmpty { null }
+            if (!demo && nomeServidor != null) {
+                atualizarCabecalho("Painel", nomeServidor)
+            }
+            val estado = cartao()
+            val linhaEstado = linha(estado, divisor = false)
+            linhaEstado.addView(pontoEstado(true))
+            textosDaLinha(
+                linhaEstado,
+                if (demo) "Servidor de exemplo"
+                else nomeServidor ?: "Seu servidor",
+                if (demo) "Nenhum servidor conectado" else "Conectado"
+            )
+            linhaEstado.addView(botaoPequeno("Atualizar") { telaPainel() })
+            linhaEstado.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(7), 1)
+            })
+            linhaEstado.addView(botaoPequeno("Trocar") {
+                conectado = false
+                demo = false
+                barra.visibility = View.GONE
+                telaConectar()
+            })
+
+            val cpu = numeroOuNulo(dados, "cpu_percent")
+            val memUsada = numeroOuNulo(dados, "mem_used_bytes")
+            val memTotal = numeroOuNulo(dados, "mem_total_bytes")
+            val temp = numeroOuNulo(dados, "temp_celsius")
+            val discos = dados.optJSONArray("disks") ?: JSONArray()
+            val disco = if (discos.length() > 0) discos.getJSONObject(0) else null
+            val discoUsado = disco?.let { numeroOuNulo(it, "used_bytes") }
+            val discoTotal = disco?.let { numeroOuNulo(it, "total_bytes") }
+
+            gradeMedidores(
+                { grade ->
+                    medidor(
+                        grade, "CPU",
+                        if (cpu == null) "sem dados" else "${cpu.toInt()}%",
+                        cpu?.let { (it / 100.0).toFloat() },
+                        ""
+                    )
+                },
+                { grade ->
+                    medidor(
+                        grade, "Memória", gb(memUsada),
+                        if (memUsada != null && memTotal != null && memTotal > 0) {
+                            (memUsada / memTotal).toFloat()
+                        } else {
+                            null
+                        },
+                        if (memTotal == null) "" else "de ${gb(memTotal)}"
+                    )
+                }
+            )
+            gradeMedidores(
+                { grade ->
+                    medidor(
+                        grade, disco?.optString("name", "Disco") ?: "Disco",
+                        if (discoUsado != null && discoTotal != null && discoTotal > 0) {
+                            "${(discoUsado / discoTotal * 100).toInt()}%"
+                        } else {
+                            "sem dados"
+                        },
+                        if (discoUsado != null && discoTotal != null && discoTotal > 0) {
+                            (discoUsado / discoTotal).toFloat()
+                        } else {
+                            null
+                        },
+                        if (discoUsado != null && discoTotal != null && discoTotal > 0) {
+                            "${gb(discoTotal - discoUsado)} livres"
+                        } else {
+                            ""
+                        }
+                    )
+                },
+                { grade ->
+                    medidor(
+                        grade, "Temperatura",
+                        if (temp == null) "sem dados" else "${temp.toInt()} °C",
+                        temp?.let { (it / 100.0).toFloat() },
+                        if (temp == null) "" else "dentro do normal"
+                    )
+                }
+            )
+            for (i in 1 until discos.length()) {
+                val extra = discos.getJSONObject(i)
+                val cartaoDisco = cartao()
+                val linhaDisco = linha(cartaoDisco, divisor = false)
+                linhaDisco.addView(iconeColorido("D", corDestaque))
+                textosDaLinha(
+                    linhaDisco,
+                    extra.optString("name", "Disco"),
+                    "${gb(numeroOuNulo(extra, "used_bytes"))} de ${gb(numeroOuNulo(extra, "total_bytes"))}"
+                )
+            }
+            val rede = cartao()
+            rotuloForte("Rede agora", rede)
+            val down = numeroOuNulo(dados, "net_down_bps")?.div(1_000_000.0)
+            val up = numeroOuNulo(dados, "net_up_bps")?.div(1_000_000.0)
+            rotuloSuave(
+                if (down == null && up == null) {
+                    "sem dados"
+                } else {
+                    "Download ${(down ?: 0.0).toInt()} Mb/s · " +
+                        "Upload ${(up ?: 0.0).toInt()} Mb/s"
+                },
+                rede
+            )
+            val energia = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            }
+            botaoEnergia(energia, "Reiniciar servidor", "restart")
+            energia.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(10), 1)
+            })
+            botaoEnergia(energia, "Desligar", "shutdown")
+            conteudo.addView(energia)
+        }
+    }
+
+    private fun corDoApp(id: String): Int = when (id.lowercase()) {
+        "jellyfin" -> Color.rgb(124, 58, 237)
+        "qbittorrent" -> Color.rgb(37, 99, 235)
+        "domus" -> corVerde
+        "tailscale" -> Color.rgb(51, 65, 85)
+        "openclaw" -> Color.rgb(217, 119, 6)
+        else -> corDestaque
+    }
+
+    private fun telaApps() {
+        renderizacaoAtual += 1
+        telaAtual = "Apps"
+        atualizarCabecalho("Apps", "Ligar, desligar, reiniciar e logs")
+        atualizarBarra()
+        conteudo.removeAllViews()
+        if (demo) selo("Dados de exemplo")
+        val renderizacao = renderizacaoAtual
+        comando(JSONObject().put("cmd", "apps")) { dados ->
+            if (renderizacao != renderizacaoAtual) return@comando
+            val lista = dados.optJSONArray("items") ?: JSONArray()
+            apps = lista
+            if (lista.length() == 0) {
+                val vazio = cartao()
+                rotuloSuave("Nenhum app carregado ainda.", vazio)
+            }
+            val cartao = if (lista.length() > 0) cartao() else null
+            for (i in 0 until lista.length()) {
+                val app = lista.getJSONObject(i)
+                val id = app.optString("id")
+                val titulo = app.optString("title", id)
+                val rodando = app.optBoolean("running")
+                val cartao = cartao!!
+                val linhaApp = linha(cartao, divisor = false)
+                linhaApp.addView(
+                    iconeApp(
+                        app,
+                        titulo.take(1).uppercase().ifEmpty { "A" },
+                        corDoApp(id)
+                    )
+                )
+                val descricao = when (id.lowercase()) {
+                    "jellyfin" -> "Filmes e séries"
+                    "qbittorrent" -> "Downloads"
+                    "domus" -> "Casa inteligente"
+                    "tailscale" -> "Acesso de fora de casa"
+                    "openclaw" -> "Assistente"
+                    else -> ""
+                }
+                textosDaLinha(
+                    linhaApp, titulo,
+                    listOf(descricao, if (rodando) "ligado" else "desligado")
+                        .filter { it.isNotEmpty() }.joinToString(" · ")
+                )
+                linhaApp.addView(pontoEstado(rodando))
+                linhaApp.addView(interruptor(rodando) { marcado ->
+                    comando(
+                        JSONObject().put("cmd", "app_status").put("id", id)
+                            .put("action", if (marcado) "start" else "stop")
+                    ) { telaApps() }
+                })
+                val acoes = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(dp(53), dp(0), 0, dp(8))
+                }
+                acoes.addView(botaoPequeno("Reiniciar") {
+                    comando(
+                        JSONObject().put("cmd", "app_status").put("id", id)
+                            .put("action", "restart")
+                    ) { telaApps() }
+                })
+                acoes.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(8), 1)
+                })
+                val caixaLogs = TextView(this).apply {
+                    textSize = 11.5f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.rgb(183, 228, 199))
+                    background = fundoArredondado(Color.rgb(10, 18, 24), 12)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    visibility = View.GONE
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                        setMargins(dp(53), dp(0), 0, dp(10))
+                    }
+                }
+                acoes.addView(botaoPequeno("Ver logs") {
+                    if (caixaLogs.visibility == View.VISIBLE) {
+                        caixaLogs.visibility = View.GONE
+                    } else {
+                        comando(JSONObject().put("cmd", "app_logs").put("id", id)) { resp ->
+                            caixaLogs.text = resp.optString("logs")
+                                .ifEmpty { "Sem logs para mostrar." }
+                            caixaLogs.visibility = View.VISIBLE
+                        }
+                    }
+                })
+                cartao.addView(acoes)
+                cartao.addView(caixaLogs)
+                if (i < lista.length() - 1) {
+                    cartao.addView(View(this).apply {
+                        setBackgroundColor(corBorda)
+                        layoutParams = LinearLayout.LayoutParams(-1, dp(1))
+                    })
+                }
+            }
+            rotuloSuave("Ligar, desligar, reiniciar e logs em cada app.")
+        }
+    }
+
+    private fun escolherArquivo() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, PEDIDO_ARQUIVO)
+    }
+
+    private fun nomeDoArquivo(uri: Uri): String {
+        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val coluna = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (coluna >= 0 && cursor.moveToFirst()) {
+                cursor.getString(coluna)?.let { return it }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "arquivo"
+    }
+
+    private fun enviarArquivo(uri: Uri) {
+        val nome = nomeDoArquivo(uri)
+        val destino = caminho
+        progresso.visibility = View.VISIBLE
+        mostrarAviso("")
+        executor.execute {
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            } catch (e: Exception) {
+                null
+            }
+            runOnUiThread {
+                progresso.visibility = View.GONE
+                if (bytes == null) {
+                    mostrarAviso("Não deu para ler o arquivo escolhido.")
+                    return@runOnUiThread
+                }
+                if (bytes.size > LIMITE_ENVIO) {
+                    mostrarAviso("Arquivo grande demais para esta versão, o limite é 200 MB.")
+                    return@runOnUiThread
+                }
+                comando(
+                    JSONObject().put("cmd", "upload")
+                        .put("dir", destino)
+                        .put("filename", nome)
+                        .put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                ) {
+                    mostrarAviso("Arquivo enviado: $nome")
+                    telaArquivos()
+                }
+            }
+        }
+    }
+
+    /**
+     * Backup manual de fotos. Escolha de desenho: destino fixo
+     * /DATA/BackupFotos no servidor, em vez da pasta aberta na
+     * tela, para o backup não cair em pasta errada por descuido.
+     * Se a pasta ainda não existir no servidor, o envio falha com
+     * a mensagem do núcleo e nada é marcado como enviado. Os ids
+     * do MediaStore já enviados ficam nas preferências, então a
+     * próxima rodada manda só o que falta. Limite de segurança:
+     * no máximo 50 fotos por rodada, das mais recentes para as
+     * mais antigas. Tudo roda fora da tela principal.
+     */
+    private fun pedirBackupFotos() {
+        if (backupRodando) {
+            mostrarAviso("O backup de fotos já está rodando.")
+            return
+        }
+        if (demo) {
+            mostrarAviso("Entre no servidor de verdade para fazer o backup de fotos.")
+            return
+        }
+        val permissao = permissaoFotos()
+        if (checkSelfPermission(permissao) == PackageManager.PERMISSION_GRANTED) {
+            rodarBackupFotos()
+        } else {
+            requestPermissions(arrayOf(permissao), PEDIDO_FOTOS)
+        }
+    }
+
+    private fun rodarBackupFotos() {
+        if (backupRodando) return
+        backupRodando = true
+        progresso.visibility = View.VISIBLE
+        mostrarAviso("Procurando fotos novas no aparelho...")
+        executor.execute {
+            val resultado = BackupFotos.executar(this, prefs, ::comandoSync) { progressoFoto ->
+                runOnUiThread { mostrarAviso(progressoFoto) }
+            }
+            runOnUiThread {
+                backupRodando = false
+                progresso.visibility = View.GONE
+                mostrarAviso(resultado.resumo())
+            }
+        }
+    }
+
+    private fun permissaoFotos(): String =
+        if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+
+    /** Liga o backup automático, pedindo a permissão de fotos se faltar. */
+    private fun ligarBackupAutomatico() {
+        if (checkSelfPermission(permissaoFotos()) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(permissaoFotos()), PEDIDO_FOTOS_AUTO)
+            return
+        }
+        val soCarregando = prefs.getBoolean(BackupAutomatico.CHAVE_CARREGANDO, false)
+        if (BackupAutomatico.agendar(this, soCarregando)) {
+            mostrarAviso(
+                "Backup automático ligado: a cada 6 horas, com rede" +
+                    if (soCarregando) " e o aparelho carregando." else "."
+            )
+        } else {
+            prefs.edit().putBoolean(BackupAutomatico.CHAVE_ATIVO, false).apply()
+            mostrarAviso("Não deu para agendar o backup automático neste aparelho.")
+        }
+        if (telaAtual == "Ajustes") telaAjustes()
+    }
+
+    /** Ícone de disco rígido desenhado, como na interface web. */
+    private fun iconeDisco(): View = object : View(this) {
+        private val tinta = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            tinta.color = if (temaEscuro) Color.rgb(28, 43, 55) else Color.rgb(224, 240, 247)
+            canvas.drawRoundRect(0f, 0f, w, h, dp(13).toFloat(), dp(13).toFloat(), tinta)
+            tinta.color = corDestaque
+            tinta.style = android.graphics.Paint.Style.STROKE
+            tinta.strokeWidth = dp(3).toFloat()
+            canvas.drawCircle(w * 0.42f, h * 0.5f, w * 0.24f, tinta)
+            tinta.style = android.graphics.Paint.Style.FILL
+            canvas.drawCircle(w * 0.42f, h * 0.5f, dp(3).toFloat(), tinta)
+            tinta.strokeWidth = dp(4).toFloat()
+            tinta.style = android.graphics.Paint.Style.STROKE
+            canvas.drawLine(w * 0.58f, h * 0.62f, w * 0.82f, h * 0.82f, tinta)
+            tinta.style = android.graphics.Paint.Style.FILL
+            canvas.drawCircle(w * 0.82f, h * 0.82f, dp(3).toFloat(), tinta)
+        }
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
+    }
+
+    private fun corDaPasta(nome: String): Int = when (nome.lowercase()) {
+        "filmes" -> Color.rgb(217, 119, 6)
+        "fotos" -> Color.rgb(124, 58, 237)
+        else -> Color.rgb(217, 119, 6)
+    }
+
+
+    private fun guardarPasta() {
+        prefs.edit()
+            .putString(CHAVE_PASTA, caminho)
+            .putString(CHAVE_RAIZ, raizAtual)
+            .apply()
+    }
+
+    /**
+     * Seletor de pastas iniciais, igual ao app original: cartões
+     * grandes com as pastas do servidor, tocar abre aquela pasta.
+     */
+    private fun telaPastas() {
+        renderizacaoAtual += 1
+        telaAtual = "Arquivos"
+        escolhendoPasta = true
+        atualizarCabecalho("Arquivos", "Escolha um disco ou pasta")
+        atualizarBarra()
+        conteudo.removeAllViews()
+        if (demo) selo("Dados de exemplo")
+        rotuloSuave("Toque num disco ou pasta para abrir. O Farol lembra o último escolhido.")
+        val renderizacao = renderizacaoAtual
+        comando(JSONObject().put("cmd", "roots")) { dados ->
+            if (renderizacao != renderizacaoAtual) return@comando
+            val lista = dados.optJSONArray("items") ?: JSONArray()
+            if (lista.length() == 0) {
+                val vazio = cartao()
+                rotuloSuave("Nenhuma pasta inicial foi devolvida pelo servidor.", vazio)
+            }
+            for (i in 0 until lista.length()) {
+                val item = lista.getJSONObject(i)
+                val nome = item.optString("name").ifEmpty { "Pasta" }
+                val destino = item.optString("path")
+                val cartao = cartao()
+                val ehDisco = item.optString("kind") == "disk"
+                val linhaPasta = linha(cartao, divisor = false)
+                linhaPasta.setPadding(0, dp(8), 0, dp(8))
+                if (ehDisco) {
+                    linhaPasta.addView(iconeDisco())
+                    val usado = numeroOuNulo(item, "used_bytes")
+                    val total = numeroOuNulo(item, "total_bytes")
+                    val detalhe = if (usado != null && total != null && total > 0) {
+                        "${gb(usado)} de ${gb(total)} usados"
+                    } else {
+                        destino
+                    }
+                    textosDaLinha(linhaPasta, nome, detalhe)
+                } else {
+                    linhaPasta.addView(iconeColorido("P", corDaPasta(nome)))
+                    textosDaLinha(linhaPasta, nome, destino)
+                }
+                linhaPasta.addView(TextView(this).apply {
+                    text = "›"
+                    textSize = 24f
+                    setTextColor(corSuave)
+                })
+                if (ehDisco) {
+                    val usado = numeroOuNulo(item, "used_bytes")
+                    val total = numeroOuNulo(item, "total_bytes")
+                    if (usado != null && total != null && total > 0) {
+                        val pct = (usado * 100 / total).toInt().coerceIn(0, 100)
+                        cartao.addView(ProgressBar(
+                            this, null, android.R.attr.progressBarStyleHorizontal
+                        ).apply {
+                            max = 100
+                            progress = pct
+                            progressTintList = ColorStateList.valueOf(
+                                if (pct >= 90) Color.rgb(220, 38, 38) else corDestaque
+                            )
+                            progressBackgroundTintList =
+                                ColorStateList.valueOf(corBorda)
+                            layoutParams = LinearLayout.LayoutParams(-1, dp(6)).apply {
+                                setMargins(0, dp(4), 0, dp(2))
+                            }
+                        })
+                        rotuloSuave("$pct% do disco em uso", cartao)
+                    }
+                }
+                if (destino.isNotEmpty()) {
+                    cartao.isClickable = true
+                    cartao.setOnClickListener {
+                        registrarPasso()
+                        caminho = destino
+                        raizAtual = destino
+                        escolhendoPasta = false
+                        guardarPasta()
+                        telaArquivos()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun telaArquivos() {
+        if (escolhendoPasta) {
+            telaPastas()
+            return
+        }
+        renderizacaoAtual += 1
+        telaAtual = "Arquivos"
+        atualizarCabecalho("Arquivos", "Enviar e baixar do servidor")
+        atualizarBarra()
+        conteudo.removeAllViews()
+        if (demo) selo("Dados de exemplo")
+        val acoes = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, 0, 0, dp(12))
+            }
+        }
+        val enviar = Button(this).apply {
+            text = "Enviar arquivo"
+            textSize = 14.5f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = fundoArredondado(corDestaque, 15)
+            stateListAnimator = null
+            setPadding(dp(10), dp(14), dp(10), dp(14))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setOnClickListener { escolherArquivo() }
+        }
+        acoes.addView(enviar)
+        acoes.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(10), 1)
+        })
+        val voltar = Button(this).apply {
+            text = if (caminho != raizAtual) "Voltar uma pasta" else "Nova pasta"
+            textSize = 14.5f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corTexto)
+            background = fundoArredondado(Color.TRANSPARENT, 13, corBorda)
+            stateListAnimator = null
+            setPadding(dp(10), dp(13), dp(10), dp(13))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setOnClickListener {
+                if (caminho != raizAtual) {
+                    caminho = caminho.substringBeforeLast('/', raizAtual)
+                    if (caminho.isEmpty() || caminho.length < raizAtual.length) {
+                        caminho = raizAtual
+                    }
+                    guardarPasta()
+                    telaArquivos()
+                } else {
+                    mostrarAviso("Criar pasta pelo app ainda não entrou nesta versão.")
+                }
+            }
+        }
+        acoes.addView(voltar)
+        conteudo.addView(acoes)
+        val linhaPastaAtual = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(0, 0, 0, dp(10))
+            }
+        }
+        linhaPastaAtual.addView(TextView(this).apply {
+            text = "Pasta: $caminho"
+            textSize = 12.5f
+            setTextColor(corSuave)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        })
+        linhaPastaAtual.addView(botaoPequeno("Pastas") { registrarPasso(); telaPastas() })
+        conteudo.addView(linhaPastaAtual)
+        val renderizacao = renderizacaoAtual
+        comando(JSONObject().put("cmd", "files").put("path", caminho)) { dados ->
+            if (renderizacao != renderizacaoAtual) return@comando
+            val lista = dados.optJSONArray("items") ?: JSONArray()
+            val cartao = cartao()
+            if (lista.length() == 0) {
+                rotuloSuave("Esta pasta está vazia.", cartao)
+            }
+            for (i in 0 until lista.length()) {
+                val item = lista.getJSONObject(i)
+                val nome = item.optString("name")
+                val ultimo = i == lista.length() - 1
+                val linhaItem = linha(cartao, divisor = !ultimo)
+                if (item.optBoolean("is_dir")) {
+                    linhaItem.addView(iconeColorido("P", corDaPasta(nome)))
+                    textosDaLinha(linhaItem, nome, "Pasta")
+                    linhaItem.addView(TextView(this).apply {
+                        text = "›"
+                        textSize = 20f
+                        setTextColor(corSuave)
+                    })
+                    linhaItem.isClickable = true
+                    linhaItem.setOnClickListener {
+                        registrarPasso()
+                        caminho = item.optString("path", caminho)
+                        guardarPasta()
+                        telaArquivos()
+                    }
+                } else {
+                    val extensao = nome.substringAfterLast('.', "").lowercase()
+                    val cor = when (extensao) {
+                        "mp4", "mkv", "avi", "mov" -> corDestaque
+                        "pdf" -> corVerde
+                        "jpg", "jpeg", "png", "webp" -> Color.rgb(124, 58, 237)
+                        else -> Color.rgb(51, 65, 85)
+                    }
+                    linhaItem.addView(
+                        iconeColorido(nome.take(1).uppercase().ifEmpty { "A" }, cor)
+                    )
+                    textosDaLinha(
+                        linhaItem, nome,
+                        gb(numeroOuNulo(item, "size_bytes"))
+                    )
+                    linhaItem.addView(botaoPequeno("Baixar") {
+                        comando(
+                            JSONObject().put("cmd", "download")
+                                .put("path", item.optString("path"))
+                        ) { resp ->
+                            try {
+                                val bytes = Base64.decode(
+                                    resp.optString("base64"), Base64.DEFAULT
+                                )
+                                val destino = java.io.File(
+                                    getExternalFilesDir(null),
+                                    resp.optString("filename", nome)
+                                )
+                                destino.writeBytes(bytes)
+                                mostrarAviso("Baixado para ${destino.absolutePath}")
+                            } catch (e: Exception) {
+                                mostrarAviso("Não deu para salvar: ${e.message}")
+                            }
+                        }
+                    })
+                }
+            }
+            val backup = cartao()
+            rotuloForte("Backup de fotos", backup)
+            rotuloSuave(
+                "Manda as fotos novas do aparelho para $PASTA_BACKUP_FOTOS " +
+                    "no servidor, no máximo $LIMITE_FOTOS_RODADA por rodada, " +
+                    "sem repetir as já enviadas. O automático fica nos Ajustes.",
+                backup
+            )
+            botaoSecundario("Backup de fotos agora", backup) { pedirBackupFotos() }
+            rotuloSuave("Baixar salva na pasta do app.")
+        }
+    }
+
+    private fun telaAtalhos() {
+        renderizacaoAtual += 1
+        telaAtual = "Atalhos"
+        atualizarCabecalho("Atalhos", "Seus serviços em um toque")
+        atualizarBarra()
+        conteudo.removeAllViews()
+        if (demo) selo("Dados de exemplo")
+        val renderizacao = renderizacaoAtual
+        comando(JSONObject().put("cmd", "apps")) { dados ->
+            if (renderizacao != renderizacaoAtual) return@comando
+            val lista = dados.optJSONArray("items") ?: JSONArray()
+            apps = lista
+            val servicos = listOf(
+                Triple("jellyfin", "Jellyfin", "Filmes e séries"),
+                Triple("qbittorrent", "qBittorrent", "Downloads"),
+                Triple("domus", "Domus", "Casa inteligente")
+            )
+            val cartao = cartao()
+            servicos.forEachIndexed { indice, (id, nome, descricao) ->
+                var url: String? = null
+                var appServico: JSONObject? = null
+                for (i in 0 until lista.length()) {
+                    val app = lista.getJSONObject(i)
+                    if (app.optString("id") == id) {
+                        appServico = app
+                        if (!app.isNull("web_url")) {
+                            url = app.optString("web_url").ifEmpty { null }
+                        }
+                    }
+                }
+                val linhaServico = linha(cartao, divisor = indice < servicos.size - 1)
+                linhaServico.addView(
+                    iconeApp(
+                        appServico,
+                        if (id == "qbittorrent") "qB" else nome.take(1),
+                        corDoApp(id)
+                    )
+                )
+                textosDaLinha(
+                    linhaServico, nome,
+                    if (url != null) descricao else "$descricao · endereço ainda não descoberto"
+                )
+                linhaServico.addView(TextView(this).apply {
+                    text = "›"
+                    textSize = 20f
+                    setTextColor(corSuave)
+                })
+                if (url != null) {
+                    linhaServico.isClickable = true
+                    val destino = url
+                    linhaServico.setOnClickListener {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(destino)))
+                    }
+                }
+            }
+            val porque = cartao()
+            rotuloForte("Por que atalhos?", porque)
+            rotuloSuave(
+                "O endereço muda entre casa e Tailscale. O app sabe qual " +
+                    "está valendo e abre cada serviço no endereço certo.",
+                porque
+            )
+        }
+    }
+
+    private fun telaAjustes() {
+        renderizacaoAtual += 1
+        telaAtual = "Ajustes"
+        atualizarCabecalho("Ajustes", "Tema, conexão e avisos")
+        atualizarBarra()
+        conteudo.removeAllViews()
+        if (demo) selo("Dados de exemplo")
+        val cartao = cartao()
+        val linhaTema = linha(cartao)
+        textosDaLinha(linhaTema, "Tema", "Claro, escuro ou seguir o celular")
+        linhaTema.addView(botaoPequeno("Alternar") {
+            prefs.edit().putBoolean(CHAVE_TEMA, !temaEscuro).apply()
+            aplicarTema()
+            telaAjustes()
+        })
+        val linhaConexao = linha(cartao)
+        textosDaLinha(
+            linhaConexao, "Reconectar automaticamente",
+            "Ao abrir, volta ao último servidor conectado. " +
+                "Local primeiro, Tailscale depois"
+        )
+        linhaConexao.addView(interruptor(
+            prefs.getBoolean(CHAVE_RECONECTAR, true)
+        ) { marcado ->
+            val editor = prefs.edit().putBoolean(CHAVE_RECONECTAR, marcado)
+            // Ligar na mão rearma a tentativa mesmo depois de sair.
+            if (marcado) editor.putBoolean(CHAVE_SAIU, false)
+            editor.apply()
+            mostrarAviso(
+                if (marcado) {
+                    "Na próxima abertura, o app reconecta sozinho " +
+                        "no último servidor."
+                } else {
+                    "Reconexão automática desligada. " +
+                        "A entrada volta a ser manual."
+                }
+            )
+        })
+        val linhaDigital = linha(cartao, divisor = false)
+        if (digitalDisponivel()) {
+            textosDaLinha(
+                linhaDigital, "Desbloqueio por digital",
+                "Para abrir o app"
+            )
+            linhaDigital.addView(interruptor(
+                prefs.getBoolean(CHAVE_DIGITAL, false)
+            ) { marcado ->
+                prefs.edit().putBoolean(CHAVE_DIGITAL, marcado).apply()
+                mostrarAviso(
+                    if (marcado) "A digital será pedida na próxima abertura."
+                    else "Desbloqueio por digital desligado."
+                )
+            })
+        } else {
+            textosDaLinha(
+                linhaDigital, "Desbloqueio por digital",
+                "Não disponível neste aparelho ou sem digital cadastrada"
+            )
+            linhaDigital.addView(TextView(this).apply {
+                text = "desligado"
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(corTexto)
+            })
+        }
+
+        val backup = cartao()
+        rotuloForte("Backup automático de fotos", backup)
+        val linhaAuto = linha(backup)
+        textosDaLinha(
+            linhaAuto, "Enviar fotos novas sozinho",
+            "A cada 6 horas, com rede"
+        )
+        linhaAuto.addView(interruptor(
+            prefs.getBoolean(BackupAutomatico.CHAVE_ATIVO, false)
+        ) { marcado ->
+            prefs.edit().putBoolean(BackupAutomatico.CHAVE_ATIVO, marcado).apply()
+            if (marcado) {
+                ligarBackupAutomatico()
+            } else {
+                BackupAutomatico.cancelar(this)
+                mostrarAviso("Backup automático desligado.")
+            }
+        })
+        val linhaCarregando = linha(backup, divisor = false)
+        textosDaLinha(
+            linhaCarregando, "Só com o aparelho carregando",
+            "Espera estar na tomada"
+        )
+        linhaCarregando.addView(interruptor(
+            prefs.getBoolean(BackupAutomatico.CHAVE_CARREGANDO, false)
+        ) { marcado ->
+            prefs.edit().putBoolean(BackupAutomatico.CHAVE_CARREGANDO, marcado).apply()
+            if (prefs.getBoolean(BackupAutomatico.CHAVE_ATIVO, false)) {
+                BackupAutomatico.agendar(this, marcado)
+                mostrarAviso(
+                    if (marcado) {
+                        "O backup automático agora espera o aparelho carregar."
+                    } else {
+                        "O backup automático pode rodar sem carregar."
+                    }
+                )
+            }
+        })
+        rotuloSuave(
+            "Usa os endereços, o usuário e a senha guardados, e manda as " +
+                "fotos novas para " + BackupFotos.PASTA + " no servidor, no " +
+                "máximo " + BackupFotos.LIMITE_RODADA + " por rodada, sem " +
+                "repetir as já enviadas. Para funcionar, a senha precisa " +
+                "estar lembrada neste aparelho: marque Lembrar a senha na " +
+                "tela de conectar e entre uma vez. Sem a senha guardada, " +
+                "o backup automático não roda.",
+            backup
+        )
+
+        val apoio = cartao()
+        rotuloForte("Apoie o Farol", apoio)
+        rotuloSuave(
+            "O Farol é gratuito e sem anúncios. Se ele te ajuda, " +
+                "você pode apoiar o desenvolvimento com um café no Ko-fi.",
+            apoio
+        )
+        botaoPrincipal("Apoiar no Ko-fi", apoio) {
+            startActivity(
+                Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://ko-fi.com/harleynascimento")
+                )
+            )
+        }
+
+        val sobre = cartao()
+        rotuloForte("Sobre", sobre)
+        val versao = try {
+            RustCore.nativeVersion() ?: "0.2.2"
+        } catch (e: UnsatisfiedLinkError) {
+            "0.2.2"
+        }
+        rotuloSuave(
+            "Farol, cliente independente para ZimaOS, sem código nem " +
+                "marca do app oficial. Atualização pelo GitHub. Versão $versao.",
+            sobre
+        )
+        botaoSecundario("Procurar atualização", sobre) {
+            comando(
+                JSONObject().put("cmd", "check_update").put("repo", "")
+            ) { dados ->
+                val mensagem = dados.optString("message")
+                mostrarAviso(
+                    mensagem.ifEmpty {
+                        if (dados.optBoolean("update_available")) {
+                            "Há uma versão nova: ${dados.optString("latest_version")}."
+                        } else {
+                            "Você já está na versão mais nova."
+                        }
+                    }
+                )
+            }
+        }
+        botaoSecundario("Apagar endereços e senha guardados", sobre) {
+            prefs.edit()
+                .remove(CHAVE_LOCAL)
+                .remove(CHAVE_TAILSCALE)
+                .remove(CHAVE_USUARIO)
+                .putBoolean(CHAVE_LEMBRAR, false)
+                .putBoolean(CHAVE_SAIU, true)
+                .apply()
+            apagarSenhaGuardada()
+            prefs.edit().putBoolean(BackupAutomatico.CHAVE_ATIVO, false).apply()
+            BackupAutomatico.cancelar(this)
+            mostrarAviso("Dados guardados apagados e backup automático desligado.")
+            telaAjustes()
+        }
+        botaoSecundario("Sair da conta", sobre) {
+            prefs.edit().putBoolean(CHAVE_SAIU, true).apply()
+            comando(JSONObject().put("cmd", "logout")) {
+                conectado = false
+                demo = false
+                barra.visibility = View.GONE
+                telaConectar()
+            }
+        }
+    }
+
+    companion object {
+        private const val PEDIDO_ARQUIVO = 42
+        private const val PEDIDO_FOTOS = 43
+        private const val PEDIDO_FOTOS_AUTO = 44
+        private const val LIMITE_ENVIO = BackupFotos.LIMITE_ENVIO
+        private const val LIMITE_FOTOS_RODADA = BackupFotos.LIMITE_RODADA
+        private const val PASTA_BACKUP_FOTOS = BackupFotos.PASTA
+        private const val CHAVE_LOCAL = "local_addr"
+        private const val CHAVE_TAILSCALE = "tailscale_addr"
+        private const val CHAVE_USUARIO = "username"
+        private const val CHAVE_LEMBRAR = "lembrar_senha"
+        private const val CHAVE_TEMA = "tema_escuro"
+        private const val CHAVE_DIGITAL = "desbloqueio_digital"
+        private const val CHAVE_RECONECTAR = "reconectar_automatico"
+        private const val CHAVE_SAIU = "saiu_da_conta"
+        private const val CHAVE_PASTA = "ultima_pasta"
+        private const val CHAVE_RAIZ = "pasta_inicial"
+    }
+}
