@@ -62,6 +62,7 @@ struct App {
     smb_mapeado: Option<String>,
     smb_avancado: bool,
     iniciar_com_windows: bool,
+    minimizar_na_abertura: u8,
     fechar_para_bandeja: bool,
     reconectar: bool,
     lembrar_senha: bool,
@@ -132,6 +133,7 @@ impl App {
             smb_mapeado: None,
             smb_avancado: false,
             iniciar_com_windows: false,
+            minimizar_na_abertura: 0,
             fechar_para_bandeja: true,
             reconectar: true,
             lembrar_senha: true,
@@ -153,6 +155,15 @@ impl App {
             sair_de_verdade: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         app.carregar_config();
+        // Iniciar minimizado: vale o argumento do autostart e a
+        // configuração ligada. A janela nasce invisível e o
+        // primeiro quadro minimiza de verdade, porque nascer só
+        // invisível fazia o eframe mostrar a janela em seguida,
+        // sem minimizar, e a bandeja não restaurava janela
+        // invisível.
+        if std::env::args().any(|a| a == "--minimized") || app.iniciar_com_windows {
+            app.minimizar_na_abertura = 20;
+        }
         if app.reconectar
             && !app.password.is_empty()
             && (!app.local_addr.is_empty() || !app.tailscale_addr.is_empty())
@@ -523,6 +534,16 @@ fn abrir_url(url: &str) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.minimizar_na_abertura > 0 {
+            if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                self.minimizar_na_abertura = 0;
+            } else {
+                self.minimizar_na_abertura -= 1;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        }
         self.receber();
         while let Ok(caminho) = self.escolha_rx.try_recv() {
             self.upload_path = caminho;
@@ -2089,7 +2110,16 @@ fn definir_autostart(ligar: bool) {
 }
 
 fn main() -> eframe::Result {
-    let minimizado = std::env::args().any(|a| a == "--minimized");
+    // A configuração é lida antes de criar a janela para ela já
+    // nascer invisível e minimizar no primeiro quadro, sem
+    // piscar. Antes só o argumento contava e a janela nascia
+    // visível mesmo com a opção ligada.
+    let config_minimizado = std::fs::read_to_string(App::caminho_config())
+        .ok()
+        .and_then(|texto| serde_json::from_str::<Value>(&texto).ok())
+        .and_then(|v| v["iniciar_com_windows"].as_bool())
+        .unwrap_or(false);
+    let minimizado = std::env::args().any(|a| a == "--minimized") || config_minimizado;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([880.0, 560.0])
