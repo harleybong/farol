@@ -4,7 +4,9 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
@@ -20,6 +22,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
@@ -39,6 +42,7 @@ import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
+import java.io.File
 import java.net.URL
 import java.util.concurrent.Executors
 
@@ -99,6 +103,11 @@ class MainActivity : Activity() {
         if (pilhaVoltar.size > 40) pilhaVoltar.removeAt(0)
     }
     private var backupRodando = false
+    // Atualização achada na checagem: versão e endereço do APK
+    // na release. Vazio quando não há versão nova.
+    private var atualizacaoVersao = ""
+    private var atualizacaoUrl = ""
+    private var baixandoAtualizacao = false
 
     private lateinit var prefs: SharedPreferences
     private lateinit var raiz: LinearLayout
@@ -2201,15 +2210,48 @@ class MainActivity : Activity() {
                 JSONObject().put("cmd", "check_update").put("repo", "")
             ) { dados ->
                 val mensagem = dados.optString("message")
-                mostrarAviso(
-                    mensagem.ifEmpty {
-                        if (dados.optBoolean("newer")) {
-                            "Há uma versão nova: ${dados.optString("latest")}."
+                when {
+                    mensagem.isNotEmpty() -> mostrarAviso(mensagem)
+                    dados.optBoolean("newer") -> {
+                        val versaoNova = dados.optString("latest")
+                        val urlApk = dados.optString("apk_url")
+                        if (urlApk.isEmpty()) {
+                            atualizacaoVersao = ""
+                            atualizacaoUrl = ""
+                            mostrarAviso(
+                                "Há uma versão nova: $versaoNova, mas a " +
+                                    "release não traz APK para baixar."
+                            )
                         } else {
-                            "Você já está na versão mais nova."
+                            atualizacaoVersao = versaoNova
+                            atualizacaoUrl = urlApk
+                            telaAjustes()
+                            mostrarAviso(
+                                "Há uma versão nova: $versaoNova. " +
+                                    "Use Baixar e instalar aqui nos Ajustes."
+                            )
                         }
                     }
-                )
+                    else -> {
+                        atualizacaoVersao = ""
+                        atualizacaoUrl = ""
+                        mostrarAviso("Você já está na versão mais nova.")
+                    }
+                }
+            }
+        }
+        if (atualizacaoUrl.isNotEmpty()) {
+            rotuloSuave(
+                "Versão nova disponível: $atualizacaoVersao. O APK baixa " +
+                    "da release do GitHub e o Android pede a sua " +
+                    "confirmação para instalar. Nada é instalado em silêncio.",
+                sobre
+            )
+            botaoPrincipal(
+                if (baixandoAtualizacao) "Baixando atualização..." else "Baixar e instalar",
+                sobre
+            ) {
+                baixarEInstalarAtualizacao()
             }
         }
         botaoSecundario("Apagar endereços e senha guardados", sobre) {
@@ -2233,6 +2275,105 @@ class MainActivity : Activity() {
                 demo = false
                 barra.visibility = View.GONE
                 telaConectar()
+            }
+        }
+    }
+
+    /**
+     * Baixa o APK da release e entrega ao instalador do sistema,
+     * que pede a confirmação da pessoa. Se faltar a permissão de
+     * instalar apps de fora da loja, abre a tela certa do Android
+     * com mensagem clara e o botão continua aqui para tentar de novo.
+     */
+    private fun baixarEInstalarAtualizacao() {
+        if (baixandoAtualizacao || atualizacaoUrl.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= 26 &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            mostrarAviso(
+                "Falta permitir que o Farol instale atualizações. " +
+                    "Ative a permissão na tela que vai abrir, volte " +
+                    "aqui e toque em Baixar e instalar de novo."
+            )
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (e: Exception) {
+                mostrarAviso(
+                    "Falta permitir que o Farol instale atualizações. " +
+                        "Abra Ajustes do Android, Apps, Farol, e ative " +
+                        "a permissão de instalar apps desconhecidos."
+                )
+            }
+            return
+        }
+        baixandoAtualizacao = true
+        progresso.visibility = View.VISIBLE
+        mostrarAviso("Baixando a atualização...")
+        telaAjustes()
+        val url = atualizacaoUrl
+        executor.execute {
+            val erro = try {
+                val destino = File(cacheDir, "farol-atualizacao.apk")
+                val conexao = URL(url).openConnection() as HttpURLConnection
+                conexao.setRequestProperty("User-Agent", "farol")
+                conexao.connectTimeout = 30000
+                conexao.readTimeout = 60000
+                conexao.inputStream.use { entrada ->
+                    destino.outputStream().use { saida ->
+                        entrada.copyTo(saida)
+                    }
+                }
+                if (destino.length() == 0L) {
+                    throw IllegalStateException("o arquivo baixado veio vazio")
+                }
+                val instalador = packageManager.packageInstaller
+                val parametros = PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL
+                )
+                parametros.setAppPackageName(packageName)
+                val sessaoId = instalador.createSession(parametros)
+                instalador.openSession(sessaoId).use { sessao ->
+                    sessao.openWrite("farol-atualizacao.apk", 0, destino.length())
+                        .use { saida ->
+                            destino.inputStream().use { entrada ->
+                                entrada.copyTo(saida)
+                            }
+                            sessao.fsync(saida)
+                        }
+                    val intencao = Intent(
+                        this, InstaladorAtualizacaoReceiver::class.java
+                    ).setAction(InstaladorAtualizacaoReceiver.ACAO)
+                    val pendente = PendingIntent.getBroadcast(
+                        this,
+                        sessaoId,
+                        intencao,
+                        PendingIntent.FLAG_UPDATE_CURRENT or
+                            PendingIntent.FLAG_MUTABLE
+                    )
+                    sessao.commit(pendente.intentSender)
+                }
+                null
+            } catch (e: Exception) {
+                android.util.Log.e("Farol", "Atualização falhou", e)
+                e.message ?: "erro desconhecido"
+            }
+            runOnUiThread {
+                baixandoAtualizacao = false
+                progresso.visibility = View.GONE
+                telaAjustes()
+                mostrarAviso(
+                    if (erro == null) {
+                        "Atualização baixada. Confirme a instalação " +
+                            "na janela do Android."
+                    } else {
+                        "Não deu para baixar a atualização: $erro"
+                    }
+                )
             }
         }
     }
