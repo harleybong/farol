@@ -11,8 +11,8 @@ android {
         applicationId = "app.farol"
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "0.2.18"
+        versionCode = 22
+        versionName = "0.2.20"
         ndk {
             abiFilters += "arm64-v8a"
         }
