@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "farol-android"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "farol-core",
  "jni 0.21.1",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "farol-core"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "serde",
  "serde_json",
@@ -1143,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "farol-windows"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "eframe",
  "farol-core",
