@@ -66,6 +66,7 @@ pub fn normalize_base(raw: &str) -> Option<String> {
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Dashboard {
+    pub server_name: Option<String>,
     pub cpu_percent: Option<f64>,
     pub mem_used_bytes: Option<u64>,
     pub mem_total_bytes: Option<u64>,
@@ -103,6 +104,7 @@ pub struct FileInfo {
 
 pub fn demo_dashboard() -> Dashboard {
     Dashboard {
+        server_name: None,
         cpu_percent: Some(23.0),
         mem_used_bytes: Some(5_100_000_000),
         mem_total_bytes: Some(8_000_000_000),
@@ -438,8 +440,17 @@ impl Client {
     }
 
     pub fn upload(&self, dir: &str, filename: &str, bytes: &[u8]) -> Result<(), String> {
+        // A interface oficial manda o destino como campo path do
+        // formulário, antes do arquivo, sem nada na URL. Mandar na
+        // URL dava erro 400 de caminho inválido no servidor real.
         let boundary = "farol-fronteira-0-1";
         let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{dir}\r\n"
+            )
+            .as_bytes(),
+        );
         body.extend_from_slice(
             format!(
                 "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -449,11 +460,7 @@ impl Client {
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         self.agent
-            .post(&format!(
-                "{}/v2_1/files/file/uploadV2?path={}",
-                self.base,
-                url_escape(dir)
-            ))
+            .post(&format!("{}/v2_1/files/file/uploadV2", self.base))
             .set("Authorization", &self.token)
             .set(
                 "Content-Type",
@@ -527,8 +534,97 @@ fn find_string(value: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+/// Nome do servidor nas respostas do painel. Primeiro os campos
+/// específicos, em qualquer profundidade. O campo genérico name só
+/// vale fora de objeto de disco e sem cara de caminho, para não
+/// mostrar nome de disco como se fosse o servidor.
+fn nome_de_interface(nome: &str) -> bool {
+    // Placa de rede não é nome de servidor: eth0, wlan0, enp3s0,
+    // wlp2s0, lo, docker0, veth, br, tailscale0 e similares.
+    let n = nome.trim().to_ascii_lowercase();
+    if n == "lo" {
+        return true;
+    }
+    for prefixo in [
+        "eth",
+        "wlan",
+        "enp",
+        "ens",
+        "eno",
+        "wlp",
+        "docker",
+        "veth",
+        "br-",
+        "tailscale",
+        "zt",
+        "bond",
+        "tun",
+        "tap",
+    ] {
+        if let Some(resto) = n.strip_prefix(prefixo) {
+            if resto.chars().next().is_some_and(|c| c.is_ascii_digit())
+                || resto.starts_with(|c: char| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_server_name(value: &Value) -> Option<String> {
+    if let Some(nome) = find_string(
+        value,
+        &["server_name", "hostname", "host_name", "device_name"],
+    ) {
+        let nome = nome.trim().to_string();
+        if !nome.is_empty() && !nome_de_interface(&nome) {
+            return Some(nome);
+        }
+    }
+    fn procurar(valor: &Value) -> Option<String> {
+        match valor {
+            Value::Object(mapa) => {
+                let parece_disco = ["size", "total", "avail", "available", "mount_point"]
+                    .iter()
+                    .any(|k| mapa.contains_key(*k));
+                // Objeto de rede tem contadores e endereço, o name
+                // dele é a placa, eth0 e similares, não o servidor.
+                let parece_rede = [
+                    "rx_bytes",
+                    "tx_bytes",
+                    "bytes_recv",
+                    "bytes_sent",
+                    "mac",
+                    "mac_address",
+                    "ipv4",
+                    "ipv6",
+                    "ip",
+                    "mtu",
+                    "speed",
+                ]
+                .iter()
+                .any(|k| mapa.contains_key(*k));
+                if !parece_disco && !parece_rede {
+                    if let Some(nome) = mapa.get("name").and_then(Value::as_str) {
+                        let nome = nome.trim();
+                        if !nome.is_empty() && !nome.starts_with('/') && !nome_de_interface(nome) {
+                            return Some(nome.to_string());
+                        }
+                    }
+                }
+                mapa.values().find_map(procurar)
+            }
+            Value::Array(itens) => itens.iter().find_map(procurar),
+            _ => None,
+        }
+    }
+    procurar(value)
+}
+
 pub fn parse_dashboard(util: &Value, hardware: &Value) -> Dashboard {
     let mut dash = Dashboard {
+        server_name: find_server_name(hardware).or_else(|| find_server_name(util)),
         cpu_percent: find_number(
             util,
             &[
@@ -1219,6 +1315,30 @@ mod tests {
         );
         assert_eq!(files[0].name, "Filmes");
         assert_eq!(files[1].path, "/DATA/video.mp4");
+    }
+
+    #[test]
+    fn le_nome_do_servidor_no_painel() {
+        let hardware = json!({"data": {"hostname": "servidor-exemplo",
+            "disks": [{"name": "ZimaOS-HD", "size": 1000000000000u64,
+                       "avail": 500000000000u64}]}});
+        let dash = parse_dashboard(&Value::Null, &hardware);
+        assert_eq!(dash.server_name.as_deref(), Some("servidor-exemplo"));
+        let aninhado = json!({"data": {"hardware": {"device_name": "caixa-exemplo"}}});
+        assert_eq!(
+            parse_dashboard(&aninhado, &Value::Null)
+                .server_name
+                .as_deref(),
+            Some("caixa-exemplo")
+        );
+        let so_disco = json!({"data": {"disks": [{"name": "ZimaOS-HD",
+            "size": 1000000000000u64, "avail": 1u64}]}});
+        assert_eq!(parse_dashboard(&so_disco, &so_disco).server_name, None);
+        // Placa de rede não vira nome do servidor.
+        let rede = json!({"data": {"net": [{"name": "eth0", "bytes_recv": 10}]}});
+        assert_eq!(parse_dashboard(&rede, &rede).server_name, None);
+        let rede2 = json!({"data": {"name": "wlan0"}});
+        assert_eq!(parse_dashboard(&rede2, &rede2).server_name, None);
     }
 
     #[test]
