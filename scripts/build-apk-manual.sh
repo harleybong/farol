@@ -32,10 +32,25 @@ cp android/app/src/main/jniLibs/arm64-v8a/libfarol.so "$WORK/lib/arm64-v8a/"
 (cd "$WORK" && zip -q unsigned.apk lib/arm64-v8a/libfarol.so)
 "$BT/zipalign" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 mkdir -p dist .tools
-if [ ! -f .tools/debug.keystore ]; then
-  "$JDK/bin/keytool" -genkeypair -keystore .tools/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+# Assinatura definitiva quando a chave local existir, em .tools,
+# fora do Git. Sem ela, cai para a chave de depuração. O arquivo
+# de senha tem a mesma senha em duas linhas, uma para a loja e
+# outra para a chave, porque o apksigner lê o arquivo em sequência.
+CHAVE="${FAROL_KEYSTORE:-.tools/farol-release.keystore}"
+SENHA_ARQUIVO="${FAROL_KEYSTORE_PASS_FILE:-.tools/farol-release.pass}"
+APELIDO="${FAROL_KEY_ALIAS:-farol}"
+if [ -f "$CHAVE" ] && [ -f "$SENHA_ARQUIVO" ]; then
+  SAIDA="dist/farol-$VERSAO-android.apk"
+  "$BT/apksigner" sign --ks "$CHAVE" --ks-key-alias "$APELIDO" \
+    --ks-pass "file:$SENHA_ARQUIVO" --key-pass "file:$SENHA_ARQUIVO" \
+    --out "$SAIDA" "$WORK/aligned.apk"
+else
+  if [ ! -f .tools/debug.keystore ]; then
+    "$JDK/bin/keytool" -genkeypair -keystore .tools/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+  fi
+  SAIDA="dist/farol-$VERSAO-android-debug.apk"
+  "$BT/apksigner" sign --ks .tools/debug.keystore --ks-pass pass:android --key-pass pass:android --out "$SAIDA" "$WORK/aligned.apk"
 fi
-"$BT/apksigner" sign --ks .tools/debug.keystore --ks-pass pass:android --key-pass pass:android --out "dist/farol-$VERSAO-android-debug.apk" "$WORK/aligned.apk"
 rm -f dist/*.idsig
-"$BT/apksigner" verify "dist/farol-$VERSAO-android-debug.apk"
-echo "APK pronto: dist/farol-$VERSAO-android-debug.apk"
+"$BT/apksigner" verify "$SAIDA"
+echo "APK pronto: $SAIDA"
