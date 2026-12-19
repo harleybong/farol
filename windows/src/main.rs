@@ -83,6 +83,12 @@ struct App {
     // 2 apps, 3 sair. Compartilhada com o handler do menu.
     #[cfg(windows)]
     tray_acao: Arc<std::sync::atomic::AtomicU8>,
+    // Identificador da janela no Windows, para tirar e devolver
+    // o botão da barra de tarefas ao ir e voltar da bandeja.
+    #[cfg(windows)]
+    hwnd: Arc<std::sync::atomic::AtomicIsize>,
+    #[cfg(windows)]
+    na_bandeja: bool,
     // Só lido pela bandeja no Windows.
     #[cfg_attr(not(windows), allow(dead_code))]
     sair_de_verdade: Arc<std::sync::atomic::AtomicBool>,
@@ -152,6 +158,10 @@ impl App {
             tray_clicado: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(windows)]
             tray_acao: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            #[cfg(windows)]
+            hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
+            #[cfg(windows)]
+            na_bandeja: false,
             sair_de_verdade: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         app.carregar_config();
@@ -163,6 +173,10 @@ impl App {
         // invisível.
         if std::env::args().any(|a| a == "--minimized") || app.iniciar_com_windows {
             app.minimizar_na_abertura = 20;
+            #[cfg(windows)]
+            {
+                app.na_bandeja = true;
+            }
         }
         if app.reconectar
             && !app.password.is_empty()
@@ -280,16 +294,19 @@ impl App {
         let id_sair = sair.id().clone();
         let ctx_menu = ctx.clone();
         let acao = Arc::clone(&self.tray_acao);
+        let hwnd_menu = Arc::clone(&self.hwnd);
         let sair_flag = Arc::clone(&self.sair_de_verdade);
         tray_icon::menu::MenuEvent::set_event_handler(Some(
             move |evento: tray_icon::menu::MenuEvent| {
                 use std::sync::atomic::Ordering::SeqCst;
                 if evento.id == id_abrir {
                     acao.store(1, SeqCst);
+                    ajustar_barra_tarefas(hwnd_menu.load(SeqCst), true);
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
                 } else if evento.id == id_apps {
                     acao.store(2, SeqCst);
+                    ajustar_barra_tarefas(hwnd_menu.load(SeqCst), true);
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
                 } else if evento.id == id_sair {
@@ -302,6 +319,7 @@ impl App {
         ));
         let ctx_icone = ctx.clone();
         let clicado = Arc::clone(&self.tray_clicado);
+        let hwnd_icone = Arc::clone(&self.hwnd);
         tray_icon::TrayIconEvent::set_event_handler(Some(move |evento| {
             if matches!(
                 evento,
@@ -311,6 +329,7 @@ impl App {
                 } | tray_icon::TrayIconEvent::DoubleClick { .. }
             ) {
                 clicado.store(true, std::sync::atomic::Ordering::SeqCst);
+                ajustar_barra_tarefas(hwnd_icone.load(std::sync::atomic::Ordering::SeqCst), true);
                 ctx_icone.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx_icone.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -532,13 +551,81 @@ fn abrir_url(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
+// Tira ou devolve o botão da barra de tarefas sem esconder a
+// janela: minimizada com o estilo de janela de ferramenta, ela
+// some da barra, mas o loop de mensagens continua vivo e o menu
+// da bandeja responde. Esconder a janela matava o loop no PC do
+// Harley, por isso o caminho é minimizar mais este estilo.
+#[cfg(windows)]
+fn ajustar_barra_tarefas(hwnd: isize, mostrar: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, indice: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, indice: i32, valor: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            depois: isize,
+            x: i32,
+            y: i32,
+            largura: i32,
+            altura: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    unsafe {
+        let atual = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let novo = if mostrar {
+            (atual & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        } else {
+            (atual | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        };
+        if novo != atual {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, novo);
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.hwnd
+                        .store(win32.hwnd.get(), std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _ = frame;
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
         if self.minimizar_na_abertura > 0 {
             if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
                 self.minimizar_na_abertura = 0;
             } else {
                 self.minimizar_na_abertura -= 1;
+                #[cfg(windows)]
+                ajustar_barra_tarefas(self.hwnd.load(std::sync::atomic::Ordering::SeqCst), false);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -573,7 +660,19 @@ impl eframe::App for App {
         #[cfg(windows)]
         {
             match self.tray_acao.swap(0, std::sync::atomic::Ordering::SeqCst) {
+                1 => {
+                    self.na_bandeja = false;
+                    ajustar_barra_tarefas(
+                        self.hwnd.load(std::sync::atomic::Ordering::SeqCst),
+                        true,
+                    );
+                }
                 2 if self.conectado => {
+                    self.na_bandeja = false;
+                    ajustar_barra_tarefas(
+                        self.hwnd.load(std::sync::atomic::Ordering::SeqCst),
+                        true,
+                    );
                     self.tela = Tela::Apps;
                     self.comando(json!({"cmd": "apps"}));
                 }
@@ -583,6 +682,8 @@ impl eframe::App for App {
                 .tray_clicado
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
+                self.na_bandeja = false;
+                ajustar_barra_tarefas(self.hwnd.load(std::sync::atomic::Ordering::SeqCst), true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -596,7 +697,12 @@ impl eframe::App for App {
                 // Minimizar, não esconder: janela invisível mata o
                 // loop de mensagens e o menu da bandeja não
                 // responde. Minimizada, o loop continua vivo e
-                // Abrir, Apps e Sair funcionam.
+                // Abrir, Apps e Sair funcionam. O estilo de janela
+                // de ferramenta tira o botão da barra de tarefas,
+                // que era o que faltava: fechar só minimizava e o
+                // Farol continuava na barra.
+                self.na_bandeja = true;
+                ajustar_barra_tarefas(self.hwnd.load(std::sync::atomic::Ordering::SeqCst), false);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
@@ -637,7 +743,8 @@ impl eframe::App for App {
         // tremer e recalcular o layout sem necessidade.
         // Tela cheia e maximizar proibidos a pedido do Harley:
         // se algo tentar, volta para janela normal na hora.
-        // Redimensionar pelas bordas e minimizar continuam.
+        // A janela é fixa no tamanho da prévia, sem redimensionar;
+        // minimizar continua.
         if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
@@ -882,9 +989,15 @@ impl App {
         // igual ao Android. Nada duplicado aqui.
     }
 
-    fn medidor(&self, ui: &mut egui::Ui, rotulo: &str, valor: String, fracao: Option<f32>) {
+    fn medidor(
+        &self,
+        ui: &mut egui::Ui,
+        largura: f32,
+        rotulo: &str,
+        valor: String,
+        fracao: Option<f32>,
+    ) {
         let pal = self.paleta();
-        let largura = ((ui.available_width() - 36.0) / 4.0 - 32.0).max(110.0);
         cartao_fixo(paleta_de(self.escuro), ui, largura, |ui| {
             ui.set_min_width(largura);
             ui.set_max_width(largura);
@@ -1026,10 +1139,15 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                // Largura calculada uma vez: dentro da linha, a
+                // largura livre encolhe a cada cartão e os
+                // medidores saíam de tamanhos diferentes.
+                let largura_medidor = ((ui.available_width() - 36.0) / 4.0 - 32.0).max(110.0);
+                ui.horizontal(|ui| {
                     let cpu = texto_numero(&dash, "cpu_percent");
                     self.medidor(
                         ui,
+                        largura_medidor,
                         "CPU",
                         cpu.map(|c| format!("{c:.0}%"))
                             .unwrap_or_else(|| "sem dados".into()),
@@ -1039,6 +1157,7 @@ impl App {
                     let total = texto_numero(&dash, "mem_total_bytes");
                     self.medidor(
                         ui,
+                        largura_medidor,
                         "Memória",
                         format!("{} de {}", gb(usado), gb(total)),
                         match (usado, total) {
@@ -1048,6 +1167,7 @@ impl App {
                     );
                     self.medidor(
                         ui,
+                        largura_medidor,
                         "Temperatura",
                         texto_numero(&dash, "temp_celsius")
                             .map(|t| format!("{t:.0} °C"))
@@ -1058,6 +1178,7 @@ impl App {
                     let up = texto_numero(&dash, "net_up_bps").unwrap_or(0.0) / 1_000_000.0;
                     self.medidor(
                         ui,
+                        largura_medidor,
                         "Rede agora, download / upload",
                         format!("{down:.0} / {up:.0} Mb/s"),
                         None,
@@ -1088,32 +1209,62 @@ impl App {
                                 );
                             }
                             for app in rodando.iter().take(5) {
-                                ui.horizontal(|ui| {
-                                    let (ret, _) = ui.allocate_exact_size(
-                                        egui::vec2(8.0, 8.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(
-                                        ret.center(),
-                                        4.0,
-                                        egui::Color32::from_rgb(10, 160, 110),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(app["title"].as_str().unwrap_or("App"))
-                                            .color(pal.texto),
-                                    );
-                                    if let Some(url) = app["web_url"].as_str() {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
+                                // Uma linha por app, largura fechada
+                                // na do cartão: ponto, nome truncado
+                                // e Abrir à direita, sem sobrepor o
+                                // app seguinte.
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(largura, 48.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(largura);
+                                        ui.set_max_width(largura);
+                                        let (ret, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            ret.center(),
+                                            4.0,
+                                            egui::Color32::from_rgb(10, 160, 110),
+                                        );
+                                        let tem_url = app["web_url"].as_str().is_some();
+                                        let largura_nome = if tem_url {
+                                            largura - 120.0
+                                        } else {
+                                            largura - 24.0
+                                        };
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(largura_nome.max(40.0), 48.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                if botao_vazado(paleta_de(self.escuro), ui, "Abrir")
-                                                {
-                                                    abrir = Some(url.to_string());
-                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            app["title"].as_str().unwrap_or("App"),
+                                                        )
+                                                        .color(pal.texto),
+                                                    )
+                                                    .truncate(),
+                                                );
                                             },
                                         );
-                                    }
-                                });
+                                        if let Some(url) = app["web_url"].as_str() {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if botao_vazado(
+                                                        paleta_de(self.escuro),
+                                                        ui,
+                                                        "Abrir",
+                                                    ) {
+                                                        abrir = Some(url.to_string());
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    },
+                                );
                             }
                         });
                         cartao_fixo(paleta_de(self.escuro), ui, largura, |ui| {
@@ -1132,15 +1283,18 @@ impl App {
                             for disk in &disks {
                                 let usado = texto_numero(disk, "used_bytes");
                                 let total = texto_numero(disk, "total_bytes");
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}: {} de {}",
-                                        disk["name"].as_str().unwrap_or("Disco"),
-                                        gb(usado),
-                                        gb(total)
-                                    ))
-                                    .strong()
-                                    .color(pal.texto),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{}: {} de {}",
+                                            disk["name"].as_str().unwrap_or("Disco"),
+                                            gb(usado),
+                                            gb(total)
+                                        ))
+                                        .strong()
+                                        .color(pal.texto),
+                                    )
+                                    .truncate(),
                                 );
                                 if let (Some(u), Some(t)) = (usado, total) {
                                     if t > 0.0 {
@@ -1892,7 +2046,14 @@ fn cartao_fixo(pal: Paleta, ui: &mut egui::Ui, largura: f32, conteudo: impl FnOn
         .show(ui, |ui| {
             ui.set_min_width(largura);
             ui.set_max_width(largura);
-            conteudo(ui);
+            // Vertical sempre: dentro de uma linha de cartões, o
+            // conteúdo herdava o layout horizontal e os itens se
+            // sobrepunham um do lado do outro.
+            ui.vertical(|ui| {
+                ui.set_min_width(largura);
+                ui.set_max_width(largura);
+                conteudo(ui);
+            });
         });
 }
 
@@ -2123,13 +2284,14 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([880.0, 560.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_min_inner_size([880.0, 560.0])
+            .with_max_inner_size([880.0, 560.0])
             .with_visible(!minimizado)
             .with_maximized(false)
             .with_fullscreen(false)
             .with_maximize_button(false)
             .with_minimize_button(true)
-            .with_resizable(true)
+            .with_resizable(false)
             .with_title("Farol"),
         ..Default::default()
     };
