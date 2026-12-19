@@ -1,0 +1,15 @@
+[package]
+name = "farol-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ponte JNI do cliente ZimaOS: expõe o núcleo Rust ao Kotlin por comandos JSON"
+
+[lib]
+name = "farol"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+farol-core = { path = "../core" }
+jni = "0.21"
+serde_json = "1"
