@@ -89,6 +89,10 @@ struct App {
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
     #[cfg(windows)]
     na_bandeja: bool,
+    // Quadros restantes repetindo o pedido de restaurar a
+    // janela ao voltar da bandeja, até confirmar visível.
+    #[cfg(windows)]
+    restaurar_quadros: u8,
     // Só lido pela bandeja no Windows.
     #[cfg_attr(not(windows), allow(dead_code))]
     sair_de_verdade: Arc<std::sync::atomic::AtomicBool>,
@@ -162,6 +166,8 @@ impl App {
             hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
             #[cfg(windows)]
             na_bandeja: false,
+            #[cfg(windows)]
+            restaurar_quadros: 0,
             sair_de_verdade: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         app.carregar_config();
@@ -301,17 +307,20 @@ impl App {
                 use std::sync::atomic::Ordering::SeqCst;
                 if evento.id == id_abrir {
                     acao.store(1, SeqCst);
-                    ajustar_barra_tarefas(hwnd_menu.load(SeqCst), true);
+                    restaurar_janela(hwnd_menu.load(SeqCst));
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
                 } else if evento.id == id_apps {
                     acao.store(2, SeqCst);
-                    ajustar_barra_tarefas(hwnd_menu.load(SeqCst), true);
+                    restaurar_janela(hwnd_menu.load(SeqCst));
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
                 } else if evento.id == id_sair {
                     acao.store(3, SeqCst);
                     sair_flag.store(true, SeqCst);
+                    fechar_janela(hwnd_menu.load(SeqCst));
                     ctx_menu.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 ctx_menu.request_repaint();
@@ -329,7 +338,8 @@ impl App {
                 } | tray_icon::TrayIconEvent::DoubleClick { .. }
             ) {
                 clicado.store(true, std::sync::atomic::Ordering::SeqCst);
-                ajustar_barra_tarefas(hwnd_icone.load(std::sync::atomic::Ordering::SeqCst), true);
+                restaurar_janela(hwnd_icone.load(std::sync::atomic::Ordering::SeqCst));
+                ctx_icone.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx_icone.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx_icone.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
@@ -604,6 +614,84 @@ fn ajustar_barra_tarefas(hwnd: isize, mostrar: bool) {
     }
 }
 
+// Restaura a janela direto na API do Windows, sem depender da
+// fila de comandos do egui. Era esse o defeito: minimizada com
+// estilo de janela de ferramenta, a janela não roda o update,
+// o comando Minimized(false) ficava na fila e o clique em
+// Abrir não fazia nada. Aqui a ordem é: devolver o estilo
+// normal, desminimizar mostrando, trazer para frente e focar.
+#[cfg(windows)]
+fn restaurar_janela(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    ajustar_barra_tarefas(hwnd, true);
+    const SW_RESTORE: i32 = 9;
+    const SW_SHOW: i32 = 5;
+    extern "system" {
+        fn ShowWindow(hwnd: isize, comando: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+    }
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+// Fecha de verdade direto na API do Windows, pelo mesmo motivo:
+// o comando Close do egui pode ficar na fila com a janela
+// minimizada na bandeja. A bandeira sair_de_verdade já está
+// ligada quando isto é chamado, então o fechamento não é
+// interceptado para a bandeja.
+#[cfg(windows)]
+fn fechar_janela(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    const WM_CLOSE: u32 = 0x0010;
+    extern "system" {
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    unsafe {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+// Instância única: abrir o exe de novo com uma instância na
+// bandeja traz a janela de volta em vez de abrir outra. Devolve
+// verdadeiro se já havia uma instância e ela foi restaurada.
+#[cfg(windows)]
+fn restaurar_instancia_existente() -> bool {
+    extern "system" {
+        fn CreateMutexW(atributos: isize, dono: i32, nome: *const u16) -> isize;
+        fn GetLastError() -> u32;
+        fn FindWindowW(classe: *const u16, titulo: *const u16) -> isize;
+    }
+    let nome_mutex: Vec<u16> = "FarolInstanciaUnica\0".encode_utf16().collect();
+    let titulo: Vec<u16> = "Farol\0".encode_utf16().collect();
+    unsafe {
+        // O identificador fica aberto de propósito durante a
+        // vida do processo, é ele que marca a instância.
+        let _mutex = CreateMutexW(0, 0, nome_mutex.as_ptr());
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let hwnd = FindWindowW(std::ptr::null(), titulo.as_ptr());
+            if hwnd != 0 {
+                restaurar_janela(hwnd);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
@@ -662,6 +750,7 @@ impl eframe::App for App {
             match self.tray_acao.swap(0, std::sync::atomic::Ordering::SeqCst) {
                 1 => {
                     self.na_bandeja = false;
+                    self.restaurar_quadros = 20;
                     ajustar_barra_tarefas(
                         self.hwnd.load(std::sync::atomic::Ordering::SeqCst),
                         true,
@@ -669,6 +758,7 @@ impl eframe::App for App {
                 }
                 2 if self.conectado => {
                     self.na_bandeja = false;
+                    self.restaurar_quadros = 20;
                     ajustar_barra_tarefas(
                         self.hwnd.load(std::sync::atomic::Ordering::SeqCst),
                         true,
@@ -683,9 +773,19 @@ impl eframe::App for App {
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
                 self.na_bandeja = false;
-                ajustar_barra_tarefas(self.hwnd.load(std::sync::atomic::Ordering::SeqCst), true);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.restaurar_quadros = 20;
+            }
+            if self.restaurar_quadros > 0 {
+                if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+                    self.restaurar_quadros -= 1;
+                    restaurar_janela(self.hwnd.load(std::sync::atomic::Ordering::SeqCst));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                } else {
+                    self.restaurar_quadros = 0;
+                }
             }
             if self.fechar_para_bandeja
                 && !self
@@ -2271,6 +2371,10 @@ fn definir_autostart(ligar: bool) {
 }
 
 fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if restaurar_instancia_existente() {
+        return Ok(());
+    }
     // A configuração é lida antes de criar a janela para ela já
     // nascer invisível e minimizar no primeiro quadro, sem
     // piscar. Antes só o argumento contava e a janela nascia
