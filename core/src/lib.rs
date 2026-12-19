@@ -275,11 +275,7 @@ impl Client {
             }
         }
         let mut hardware = Vec::new();
-        for rota in [
-            "/v1/sys/disk",
-            "/v1/storage?system=true",
-            "/v1/sys/hardware/info",
-        ] {
+        for rota in ["/v1/storage?system=true", "/v1/sys/hardware/info"] {
             if let Ok(valor) = self.get_json(rota) {
                 hardware.push(valor);
             }
@@ -759,6 +755,45 @@ pub fn parse_dashboard(util: &Value, hardware: &Value) -> Dashboard {
             }
             _ => {}
         }
+    }
+    // Rota lida no pacote da interface web do próprio ZimaOS: o cartão
+    // Armazenamento lê sys_disk da resposta de GET /v1/sys/utilization,
+    // com size, used, avail e health. A extração é explícita nessa chave,
+    // sem varrer a resposta de uso, para o objeto de memória da mesma
+    // resposta nunca virar disco.
+    fn disco_do_sys_disk(valor: &Value) -> Option<DiskInfo> {
+        let bruto = find_key(valor, "sys_disk")?;
+        let objeto;
+        let mapa = match bruto {
+            Value::Object(mapa) => mapa,
+            // No evento de socket o mesmo campo vem como texto JSON.
+            Value::String(texto) => {
+                objeto = serde_json::from_str::<Value>(texto).ok()?;
+                objeto.as_object()?
+            }
+            _ => return None,
+        };
+        let total = mapa
+            .get("size")
+            .and_then(as_u64)
+            .filter(|t| *t > 1_000_000_000)?;
+        let usado = mapa
+            .get("used")
+            .and_then(as_u64)
+            .filter(|u| *u <= total)
+            .or_else(|| {
+                mapa.get("avail")
+                    .and_then(as_u64)
+                    .map(|livre| total.saturating_sub(livre))
+            })?;
+        Some(DiskInfo {
+            name: "Disco".into(),
+            used_bytes: Some(usado),
+            total_bytes: Some(total),
+        })
+    }
+    if let Some(disco) = disco_do_sys_disk(util).or_else(|| disco_do_sys_disk(hardware)) {
+        dash.disks.push(disco);
     }
     coletar_discos(hardware, &mut dash.disks);
     if let Some(items) = find_key(hardware, "disks").and_then(Value::as_array) {
@@ -1444,6 +1479,22 @@ mod tests {
             "memory": {"total": 8000000000u64, "free": 2900000000u64}}}),
         );
         assert!(sem_disco.disks.is_empty());
+        // Formato real lido no pacote da interface web: o cartão
+        // Armazenamento lê sys_disk da resposta de /v1/sys/utilization,
+        // na mesma resposta em que vem o objeto de memória.
+        let utilizacao = json!({"data": {
+            "cpu": {"percent": 23.5},
+            "mem": {"available": 2900000000u64, "free": 2900000000u64,
+                    "total": 8000000000u64, "used": 5100000000u64,
+                    "usedPercent": 63.75},
+            "sys_disk": {"avail": 800000000000u64, "health": "true",
+                         "size": 2000000000000u64, "used": 1200000000000u64},
+            "sys_usb": []}});
+        let dash = parse_dashboard(&utilizacao, &Value::Null);
+        assert_eq!(dash.mem_total_bytes, Some(8_000_000_000));
+        assert_eq!(dash.disks.len(), 1);
+        assert_eq!(dash.disks[0].used_bytes, Some(1_200_000_000_000));
+        assert_eq!(dash.disks[0].total_bytes, Some(2_000_000_000_000));
     }
 
     #[test]
