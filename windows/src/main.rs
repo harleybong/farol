@@ -42,6 +42,9 @@ struct App {
     apps: Vec<Value>,
     arquivos: Vec<Value>,
     raizes: Vec<Value>,
+    // Logo do Farol no topo do menu lateral, o mesmo ícone do
+    // executável, da bandeja e do Android.
+    logo_farol: Option<egui::TextureHandle>,
     icones: HashMap<String, egui::TextureHandle>,
     icones_pendentes: HashSet<String>,
     icone_tx: Sender<(String, Vec<u8>)>,
@@ -130,6 +133,7 @@ impl App {
             apps: Vec::new(),
             arquivos: Vec::new(),
             raizes: Vec::new(),
+            logo_farol: None,
             icones: HashMap::new(),
             icones_pendentes: HashSet::new(),
             icone_tx,
@@ -210,6 +214,24 @@ impl App {
         #[cfg(windows)]
         app.criar_bandeja(ctx);
         app
+    }
+
+    // Textura do logo, carregada uma vez do ícone embutido.
+    fn logo_farol(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if self.logo_farol.is_none() {
+            let imagem = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+                .ok()?
+                .resize_exact(96, 96, image::imageops::FilterType::Lanczos3)
+                .to_rgba8();
+            let (largura, altura) = imagem.dimensions();
+            let colorida = egui::ColorImage::from_rgba_unmultiplied(
+                [largura as usize, altura as usize],
+                imagem.as_raw(),
+            );
+            self.logo_farol =
+                Some(ctx.load_texture("logo_farol", colorida, egui::TextureOptions::LINEAR));
+        }
+        self.logo_farol.as_ref().map(|textura| textura.id())
     }
 
     fn caminho_config() -> std::path::PathBuf {
@@ -947,6 +969,7 @@ impl eframe::App for App {
         // Menu lateral fixo da prévia aprovada: logo, telas e
         // Tema embaixo, item ativo destacado.
         {
+            let logo = self.logo_farol(ctx);
             let pal = self.paleta();
             let fundo_rail = if self.escuro {
                 egui::Color32::from_rgb(16, 29, 39)
@@ -963,17 +986,22 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let (ret, _) =
-                            ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(ret, 11.0, egui::Color32::from_rgb(11, 126, 164));
-                        ui.painter().text(
-                            ret.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "F",
-                            egui::FontId::proportional(18.0),
-                            egui::Color32::WHITE,
-                        );
+                        // Logo do farol com feixe de luz, no lugar
+                        // da letra genérica de antes.
+                        if let Some(logo) = logo {
+                            ui.add(
+                                egui::Image::new((logo, egui::vec2(38.0, 38.0)))
+                                    .corner_radius(11.0),
+                            );
+                        } else {
+                            let (ret, _) = ui
+                                .allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                            ui.painter().rect_filled(
+                                ret,
+                                11.0,
+                                egui::Color32::from_rgb(10, 46, 69),
+                            );
+                        }
                         ui.vertical(|ui| {
                             ui.label(
                                 egui::RichText::new("Farol")
@@ -2495,8 +2523,27 @@ fn main() -> eframe::Result {
         .and_then(|v| v["iniciar_com_windows"].as_bool())
         .unwrap_or(false);
     let minimizado = std::env::args().any(|a| a == "--minimized") || config_minimizado;
+    // Ícone da janela, o mesmo do executável e da bandeja, para a
+    // barra de título e a barra de tarefas mostrarem o farol.
+    let icone_janela = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+        .ok()
+        .map(|img| {
+            let rgba = img
+                .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+                .to_rgba8();
+            let (largura, altura) = rgba.dimensions();
+            std::sync::Arc::new(egui::IconData {
+                rgba: rgba.into_raw(),
+                width: largura,
+                height: altura,
+            })
+        });
+    let mut viewport = egui::ViewportBuilder::default();
+    if let Some(icone) = icone_janela {
+        viewport = viewport.with_icon(icone);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_inner_size([880.0, 560.0])
             .with_min_inner_size([880.0, 560.0])
             .with_max_inner_size([880.0, 560.0])

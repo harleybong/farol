@@ -27,6 +27,7 @@ import android.text.InputType
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -342,12 +343,6 @@ class MainActivity : Activity() {
             if (borda != null) setStroke(dp(1), borda)
         }
 
-    private fun fundoGradiente(): GradientDrawable =
-        GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(corDestaque, corVerde)
-        ).apply { cornerRadius = dp(13).toFloat() }
-
     // Desenho de borda a borda: sem pedir isso, o Android pinta a
     // faixa da barra de status de preto a partir do notch. Aqui as
     // barras ficam transparentes sobre o fundo do app e só os
@@ -455,13 +450,23 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18), dp(16), dp(18), dp(8))
         }
-        linha.addView(TextView(this).apply {
-            text = "F"
-            textSize = 19f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = fundoGradiente()
+        // Logo do Farol, o mesmo ícone do lançador, no lugar da
+        // letra genérica de antes.
+        linha.addView(ImageView(this).apply {
+            val icone = resources.getIdentifier(
+                "ic_launcher", "mipmap", packageName
+            )
+            if (icone != 0) setImageResource(icone)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = "Farol"
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(
+                        0, 0, view.width, view.height, dp(11).toFloat()
+                    )
+                }
+            }
+            clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
         })
         val textos = LinearLayout(this).apply {
