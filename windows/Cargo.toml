@@ -3,17 +3,15 @@ name = "farol-windows"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Interface Windows do cliente ZimaOS, em Rust com egui"
-
-[dependencies]
-farol-core = { path = "../core" }
-eframe = "0.32"
-serde_json = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+description = "Interface Windows do cliente ZimaOS, em Rust com GPUI"
 
 [target.'cfg(windows)'.dependencies]
+farol-core = { path = "../core" }
+serde_json = "1"
 raw-window-handle = "0.6"
+gpui = { version = "0.2", default-features = false, features = ["windows-manifest"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 tray-icon = "0.21"
 rfd = "0.15"
 keyring = { version = "3", default-features = false, features = ["windows-native"] }

@@ -1,0 +1,3841 @@
+//! Interface Windows do Farol, cliente independente para ZimaOS,
+//! em Rust com GPUI e animações completas.
+//!
+//! Todas as telas do app anterior: conectar, painel, apps,
+//! arquivos, atalhos e ajustes, reaproveitando o núcleo
+//! farol-core pela mesma fronteira de comandos JSON. Bandeja,
+//! SMB, atualização com download e instância única mantêm os
+//! comportamentos já provados no PC do Harley.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use farol_core::Session;
+use gpui::{
+    canvas, div, ease_in_out, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*,
+    px, rgb, size, Animation, AnimationExt, AnyElement, App, Application, Bounds, ClipboardItem,
+    Context, Div, ElementId, ElementInputHandler, EntityInputHandler, ExternalPaths, FocusHandle,
+    FontWeight, Image, ImageFormat, KeyDownEvent, Pixels, Point, ScrollHandle, SharedString,
+    TitlebarOptions, UTF16Selection, Window, WindowBounds, WindowOptions,
+};
+use serde_json::{json, Value};
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Tela {
+    Conectar,
+    Painel,
+    Apps,
+    Arquivos,
+    Atalhos,
+    Ajustes,
+}
+
+impl Tela {
+    fn indice(self) -> u64 {
+        match self {
+            Tela::Conectar => 0,
+            Tela::Painel => 1,
+            Tela::Apps => 2,
+            Tela::Arquivos => 3,
+            Tela::Atalhos => 4,
+            Tela::Ajustes => 5,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum Campo {
+    Local,
+    Tailscale,
+    Usuario,
+    Senha,
+    Caminho,
+    Upload,
+    SmbShare,
+    SmbLetra,
+    SmbUsuario,
+    SmbSenha,
+}
+
+#[derive(Clone, Debug)]
+enum Acao {
+    Navegar(Tela),
+    Entrar,
+    ProcurarRede,
+    Exemplo,
+    AtualizarPainel,
+    Energia(String),
+    ConfirmarEnergia,
+    CancelarEnergia,
+    AppStatus { id: String, acao: String },
+    AppLogs(String),
+    AbrirUrl(String),
+    Raiz(String),
+    VoltarPasta,
+    AbrirPasta(String),
+    BaixarArquivo(String),
+    EscolherArquivo,
+    EnviarArquivo,
+    SmbFacil,
+    Smb(String),
+    SmbAvancado,
+    AbrirExplorer,
+    Tema,
+    Alternar(String),
+    ProcurarAtualizacao,
+    BaixarInstalador,
+    SairConta,
+    Kofi,
+}
+
+enum Mensagem {
+    Texto(String),
+    Comando(Value),
+    Icone(String, Vec<u8>),
+    EscolhaArquivo(String),
+}
+
+#[derive(Clone, Copy)]
+struct Tema {
+    fundo: u32,
+    fundo2: u32,
+    rail: u32,
+    rail2: u32,
+    cartao: u32,
+    cartao2: u32,
+    hover: u32,
+    borda: u32,
+    borda_hover: u32,
+    texto: u32,
+    suave: u32,
+    campo: u32,
+    trilha: u32,
+    verde: u32,
+    verde_fundo: u32,
+    azul: u32,
+    azul_claro: u32,
+    vermelho: u32,
+    amarelo: u32,
+    brilho: u32,
+    brilho2: u32,
+}
+
+fn tema_de(escuro: bool) -> Tema {
+    if escuro {
+        Tema {
+            fundo: 0x0b1622,
+            fundo2: 0x0d1d2e,
+            rail: 0x10293f,
+            rail2: 0x0a1826,
+            cartao: 0x122636,
+            cartao2: 0x153046,
+            hover: 0x17334a,
+            borda: 0x1d3d54,
+            borda_hover: 0x2e6b8f,
+            texto: 0xe8f1f8,
+            suave: 0x8fb3c7,
+            campo: 0x0e2233,
+            trilha: 0x1d3d54,
+            verde: 0x2ee6a8,
+            verde_fundo: 0x0d2b26,
+            azul: 0x0b7ea4,
+            azul_claro: 0x16425e,
+            vermelho: 0xff6b6b,
+            amarelo: 0xffd166,
+            brilho: 0x1a5a7d,
+            brilho2: 0x0d3d33,
+        }
+    } else {
+        Tema {
+            fundo: 0xeef2f5,
+            fundo2: 0xe2edf4,
+            rail: 0xffffff,
+            rail2: 0xe8f1f7,
+            cartao: 0xffffff,
+            cartao2: 0xf4f8fb,
+            hover: 0xeaf3f9,
+            borda: 0xd7e3ec,
+            borda_hover: 0x0b7ea4,
+            texto: 0x14212b,
+            suave: 0x5d7180,
+            campo: 0xf4f8fa,
+            trilha: 0xdbe7ef,
+            verde: 0x0aa06e,
+            verde_fundo: 0xdcf5e9,
+            azul: 0x0b7ea4,
+            azul_claro: 0xd8edf6,
+            vermelho: 0xd92d20,
+            amarelo: 0xf4a261,
+            brilho: 0xbfe3f2,
+            brilho2: 0xc9f2df,
+        }
+    }
+}
+
+fn degrade(angulo: f32, de: u32, para: u32) -> gpui::Background {
+    linear_gradient(
+        angulo,
+        linear_color_stop(rgb(de), 0.0),
+        linear_color_stop(rgb(para), 1.0),
+    )
+}
+
+fn texto_numero(v: &Value, chave: &str) -> Option<f64> {
+    v.get(chave)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+}
+
+fn gb(bytes: Option<f64>) -> String {
+    match bytes {
+        Some(b) if b >= 1_000_000_000_000.0 => {
+            format!("{:.2} TB", b / 1_000_000_000_000.0).replace('.', ",")
+        }
+        Some(b) => format!("{:.1} GB", b / 1_000_000_000.0).replace('.', ","),
+        None => "sem dados".into(),
+    }
+}
+
+fn truncar(texto: &str, limite: usize) -> String {
+    if texto.chars().count() > limite {
+        format!("{}...", texto.chars().take(limite).collect::<String>())
+    } else {
+        texto.to_string()
+    }
+}
+
+struct Farol {
+    session: Arc<Session>,
+    tx: Sender<String>,
+    rx: Receiver<String>,
+    msg_tx: Sender<Mensagem>,
+    msg_rx: Receiver<Mensagem>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    tela: Tela,
+    geracao: u64,
+    conectado: bool,
+    demo: bool,
+    escuro: bool,
+    ocupado: bool,
+    aviso: String,
+    local_addr: String,
+    tailscale_addr: String,
+    username: String,
+    password: String,
+    base: String,
+    dashboard: Option<Value>,
+    apps: Vec<Value>,
+    arquivos: Vec<Value>,
+    raizes: Vec<Value>,
+    logo: Arc<Image>,
+    icones: HashMap<String, Arc<Image>>,
+    icones_pendentes: HashSet<String>,
+    caminho: String,
+    upload_path: String,
+    logs: String,
+    smb_share: String,
+    smb_letter: String,
+    smb_user: String,
+    smb_password: String,
+    smb_persistent: bool,
+    smb_status: String,
+    smb_mapeado: Option<String>,
+    smb_avancado: bool,
+    iniciar_com_windows: bool,
+    fechar_para_bandeja: bool,
+    reconectar: bool,
+    lembrar_senha: bool,
+    confirmar_energia: Option<String>,
+    atualizacao_versao: String,
+    atualizacao_url: String,
+    baixando_atualizacao: bool,
+    campo_ativo: Option<Campo>,
+    cursor: usize,
+    marcado: Option<(usize, usize)>,
+    fila_comandos: VecDeque<Value>,
+    minimizar_pendente: u8,
+    // Compartilhados com a bandeja e com o fechamento da janela.
+    bandeja: Option<tray_icon::TrayIcon>,
+    tray_acao: Arc<AtomicU8>,
+    sair_de_verdade: Arc<AtomicBool>,
+    fechar_bandeja_flag: Arc<AtomicBool>,
+    hwnd: Arc<AtomicIsize>,
+    barra_titulo_escuro: Option<bool>,
+}
+
+impl Farol {
+    fn novo(cx: &mut Context<Self>, minimizado: bool) -> Self {
+        let (tx, rx) = channel();
+        let (msg_tx, msg_rx) = channel();
+        let mut app = Farol {
+            session: Arc::new(Session::new()),
+            tx,
+            rx,
+            msg_tx,
+            msg_rx,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            tela: Tela::Conectar,
+            geracao: 1,
+            conectado: false,
+            demo: false,
+            escuro: true,
+            ocupado: false,
+            aviso: String::new(),
+            local_addr: String::new(),
+            tailscale_addr: String::new(),
+            username: String::new(),
+            password: String::new(),
+            base: String::new(),
+            dashboard: None,
+            apps: Vec::new(),
+            arquivos: Vec::new(),
+            raizes: Vec::new(),
+            logo: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/icon.png").to_vec(),
+            )),
+            icones: HashMap::new(),
+            icones_pendentes: HashSet::new(),
+            caminho: "/DATA".into(),
+            upload_path: String::new(),
+            logs: String::new(),
+            smb_share: "ZimaOS-HD".into(),
+            smb_letter: "Z".into(),
+            smb_user: String::new(),
+            smb_password: String::new(),
+            smb_persistent: true,
+            smb_status: String::new(),
+            smb_mapeado: None,
+            smb_avancado: false,
+            iniciar_com_windows: false,
+            fechar_para_bandeja: true,
+            reconectar: true,
+            lembrar_senha: true,
+            confirmar_energia: None,
+            atualizacao_versao: String::new(),
+            atualizacao_url: String::new(),
+            baixando_atualizacao: false,
+            campo_ativo: None,
+            cursor: 0,
+            marcado: None,
+            fila_comandos: VecDeque::new(),
+            minimizar_pendente: if minimizado { 20 } else { 0 },
+            bandeja: None,
+            tray_acao: Arc::new(AtomicU8::new(0)),
+            sair_de_verdade: Arc::new(AtomicBool::new(false)),
+            fechar_bandeja_flag: Arc::new(AtomicBool::new(true)),
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            barra_titulo_escuro: None,
+        };
+        app.carregar_config();
+        app.fechar_bandeja_flag
+            .store(app.fechar_para_bandeja, Ordering::SeqCst);
+        if app.reconectar
+            && !app.password.is_empty()
+            && (!app.local_addr.is_empty() || !app.tailscale_addr.is_empty())
+            && !app.username.is_empty()
+        {
+            app.aviso = "Reconectando no último servidor...".into();
+            let cmd = json!({
+                "cmd": "login",
+                "local_addr": app.local_addr,
+                "tailscale_addr": app.tailscale_addr,
+                "username": app.username,
+                "password": app.password,
+            });
+            app.comando(cmd);
+        }
+        app.criar_bandeja();
+        app
+    }
+
+    fn caminho_config() -> std::path::PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        base.join("farol").join("config.json")
+    }
+
+    fn carregar_config(&mut self) {
+        let Ok(texto) = std::fs::read_to_string(Self::caminho_config()) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&texto) else {
+            return;
+        };
+        self.local_addr = v["local_addr"].as_str().unwrap_or("").into();
+        self.tailscale_addr = v["tailscale_addr"].as_str().unwrap_or("").into();
+        self.username = v["username"].as_str().unwrap_or("").into();
+        self.smb_share = v["smb_share"].as_str().unwrap_or("ZimaOS-HD").into();
+        self.smb_letter = v["smb_letter"].as_str().unwrap_or("Z").into();
+        self.smb_user = v["smb_user"].as_str().unwrap_or("").into();
+        self.escuro = v["escuro"].as_bool().unwrap_or(true);
+        self.iniciar_com_windows = v["iniciar_com_windows"].as_bool().unwrap_or(false);
+        self.fechar_para_bandeja = v["fechar_para_bandeja"].as_bool().unwrap_or(true);
+        self.reconectar = v["reconectar"].as_bool().unwrap_or(true);
+        self.lembrar_senha = v["lembrar_senha"].as_bool().unwrap_or(true);
+        if self.lembrar_senha && !self.username.is_empty() {
+            if let Ok(entry) = keyring::Entry::new("farol", &self.username) {
+                if let Ok(senha) = entry.get_password() {
+                    self.password = senha;
+                }
+            }
+        }
+    }
+
+    fn salvar_config(&self) {
+        let v = json!({
+            "local_addr": self.local_addr,
+            "tailscale_addr": self.tailscale_addr,
+            "username": self.username,
+            "smb_share": self.smb_share,
+            "smb_letter": self.smb_letter,
+            "smb_user": self.smb_user,
+            "escuro": self.escuro,
+            "iniciar_com_windows": self.iniciar_com_windows,
+            "fechar_para_bandeja": self.fechar_para_bandeja,
+            "reconectar": self.reconectar,
+            "lembrar_senha": self.lembrar_senha,
+        });
+        let caminho = Self::caminho_config();
+        if let Some(pasta) = caminho.parent() {
+            let _ = std::fs::create_dir_all(pasta);
+        }
+        let _ = std::fs::write(caminho, v.to_string());
+    }
+
+    fn comando(&mut self, cmd: Value) {
+        // Um comando por vez no núcleo, mas nenhum pedido some:
+        // navegação rápida e vários arquivos arrastados entram
+        // na fila e rodam em ordem.
+        if self.ocupado {
+            self.fila_comandos.push_back(cmd);
+            return;
+        }
+        self.enviar_comando(cmd);
+    }
+
+    fn enviar_comando(&mut self, cmd: Value) {
+        self.ocupado = true;
+        let session = Arc::clone(&self.session);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let resp = session.handle_command(&cmd.to_string());
+            let _ = tx.send(resp);
+        });
+    }
+
+    fn atualizar_tudo(&mut self) {
+        self.comando(json!({"cmd": "dashboard"}));
+    }
+
+    fn ir_para(&mut self, tela: Tela) {
+        if self.tela != tela {
+            self.tela = tela;
+            self.geracao += 1;
+            self.campo_ativo = None;
+        }
+        match tela {
+            Tela::Painel => self.atualizar_tudo(),
+            Tela::Apps | Tela::Atalhos => self.comando(json!({"cmd": "apps"})),
+            Tela::Arquivos => {
+                if self.raizes.is_empty() {
+                    self.comando(json!({"cmd": "roots"}));
+                } else {
+                    let caminho = self.caminho.clone();
+                    self.comando(json!({"cmd": "files", "path": caminho}));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn receber(&mut self) -> bool {
+        let mut mudou = false;
+        while let Ok(raw) = self.rx.try_recv() {
+            mudou = true;
+            self.ocupado = false;
+            let resp: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            if resp["ok"] != true {
+                self.aviso = resp["error"]
+                    .as_str()
+                    .unwrap_or("Algo deu errado.")
+                    .to_string();
+                continue;
+            }
+            let data = &resp["data"];
+            if let Some(base) = data["base"].as_str() {
+                self.base = base.to_string();
+                self.aviso.clear();
+                self.conectado = true;
+                self.demo = false;
+                self.tela = Tela::Painel;
+                self.geracao += 1;
+                self.atualizar_tudo();
+            } else if data["demo"] == true && self.tela == Tela::Conectar {
+                self.aviso.clear();
+                self.conectado = true;
+                self.demo = true;
+                self.base = "exemplo".into();
+                self.tela = Tela::Painel;
+                self.geracao += 1;
+                self.atualizar_tudo();
+            } else if data.get("cpu_percent").is_some() || data.get("disks").is_some() {
+                self.dashboard = Some(data.clone());
+                // Sem subir a geração aqui: dado novo não pode
+                // reiniciar as animações de entrada no meio da
+                // troca de aba, era isso que tremia a tela.
+                self.comando(json!({"cmd": "apps"}));
+            } else if data["kind"].as_str() == Some("discover")
+                || (data
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|a| !a.is_empty() && a.iter().all(|v| v.is_string()))
+                    == Some(true)
+                    && self.tela == Tela::Conectar)
+            {
+                let achados: Vec<String> = data["items"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(primeiro) = achados.first() {
+                    self.local_addr = primeiro.clone();
+                    self.aviso = format!("Servidor encontrado em {primeiro}.");
+                } else {
+                    self.aviso = "Nenhum servidor encontrado nesta faixa de rede.".into();
+                }
+            } else if let Some(items) = data["items"].as_array() {
+                match data["kind"].as_str() {
+                    Some("roots") => {
+                        self.raizes = items.clone();
+                        let caminho = self.caminho.clone();
+                        self.comando(json!({"cmd": "files", "path": caminho}));
+                    }
+                    Some("files") => self.arquivos = items.clone(),
+                    Some("apps") => self.apps = items.clone(),
+                    _ if self.tela == Tela::Arquivos => self.arquivos = items.clone(),
+                    _ => self.apps = items.clone(),
+                }
+            } else if let Some(encoded) = data["base64"].as_str() {
+                let nome = data["filename"].as_str().unwrap_or("arquivo");
+                match farol_core::base64_decode(encoded) {
+                    Ok(bytes) => {
+                        let mut destino = std::env::home_dir()
+                            .map(|h| h.join("Downloads").join(nome))
+                            .unwrap_or_else(|| std::path::PathBuf::from(nome));
+                        if destino.exists() {
+                            let tronco = destino
+                                .file_stem()
+                                .map(|t| t.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "arquivo".into());
+                            let extensao = destino
+                                .extension()
+                                .map(|e| format!(".{}", e.to_string_lossy()))
+                                .unwrap_or_default();
+                            for n in 1..1000 {
+                                let candidato =
+                                    destino.with_file_name(format!("{tronco} ({n}){extensao}"));
+                                if !candidato.exists() {
+                                    destino = candidato;
+                                    break;
+                                }
+                            }
+                        }
+                        match std::fs::write(&destino, bytes) {
+                            Ok(()) => self.aviso = format!("Baixado para {}", destino.display()),
+                            Err(e) => self.aviso = format!("Não deu para salvar: {e}"),
+                        }
+                    }
+                    Err(e) => self.aviso = e,
+                }
+            } else if let Some(logs) = data["logs"].as_str() {
+                self.logs = logs.to_string();
+            } else if data.get("power").is_some() {
+                self.aviso = "Pedido enviado ao servidor.".into();
+            } else if data.get("configured").is_some() {
+                if let Some(mensagem) = data["message"].as_str() {
+                    self.aviso = mensagem.to_string();
+                } else if data["newer"] == true {
+                    let versao = data["latest"].as_str().unwrap_or("").to_string();
+                    let url = data["windows_url"].as_str().unwrap_or("").to_string();
+                    if url.is_empty() {
+                        self.atualizacao_versao.clear();
+                        self.atualizacao_url.clear();
+                        self.aviso = format!(
+                            "Há uma versão nova: {versao}, mas a release não traz instalador para baixar."
+                        );
+                    } else {
+                        self.atualizacao_versao = versao.clone();
+                        self.atualizacao_url = url;
+                        self.aviso = format!(
+                            "Há uma versão nova: {versao}. Use Baixar instalador nos Ajustes."
+                        );
+                    }
+                } else {
+                    self.atualizacao_versao.clear();
+                    self.atualizacao_url.clear();
+                    self.aviso = "Você já está na versão mais nova.".into();
+                }
+            } else if data.get("filename").is_some() {
+                self.aviso = "Arquivo enviado.".into();
+                let caminho = self.caminho.clone();
+                self.comando(json!({"cmd": "files", "path": caminho}));
+            } else if data.get("action").is_some() {
+                self.comando(json!({"cmd": "apps"}));
+            } else if data["logged_out"] == true {
+                self.conectado = false;
+                self.demo = false;
+                self.tela = Tela::Conectar;
+                self.geracao += 1;
+                self.dashboard = None;
+                self.apps.clear();
+                self.arquivos.clear();
+                self.raizes.clear();
+                self.logs.clear();
+            }
+        }
+        while let Ok(msg) = self.msg_rx.try_recv() {
+            mudou = true;
+            match msg {
+                Mensagem::Texto(texto) => {
+                    if texto.contains("mapeado para") {
+                        self.smb_mapeado = texto.split_whitespace().nth(1).map(str::to_string);
+                    } else if texto.contains("desmapeado") {
+                        self.smb_mapeado = None;
+                    }
+                    if texto.starts_with("Instalador baixado")
+                        || texto.starts_with("Não deu para baixar o instalador")
+                    {
+                        self.baixando_atualizacao = false;
+                    }
+                    if !texto.starts_with("Instalador")
+                        && !texto.starts_with("Não deu para baixar o instalador")
+                    {
+                        self.smb_status = texto.clone();
+                    }
+                    self.aviso = texto;
+                }
+                Mensagem::Icone(url, bytes) => {
+                    self.icones_pendentes.remove(&url);
+                    if let Some(formato) = formato_imagem(&bytes) {
+                        self.icones
+                            .insert(url, Arc::new(Image::from_bytes(formato, bytes)));
+                    }
+                }
+                Mensagem::Comando(cmd) => self.comando(cmd),
+                Mensagem::EscolhaArquivo(caminho) => {
+                    self.upload_path = caminho;
+                }
+            }
+        }
+        if !self.ocupado {
+            if let Some(proximo) = self.fila_comandos.pop_front() {
+                self.enviar_comando(proximo);
+                mudou = true;
+            }
+        }
+        mudou
+    }
+
+    fn nome_servidor(&self) -> Option<String> {
+        self.dashboard
+            .as_ref()
+            .and_then(|d| d.get("server_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+    }
+}
+
+fn formato_imagem(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some(ImageFormat::Png)
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        Some(ImageFormat::Jpeg)
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageFormat::Webp)
+    } else if bytes.starts_with(b"GIF") {
+        Some(ImageFormat::Gif)
+    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        Some(ImageFormat::Svg)
+    } else {
+        None
+    }
+}
+
+impl Farol {
+    fn valor_campo(&self, campo: Campo) -> &str {
+        match campo {
+            Campo::Local => &self.local_addr,
+            Campo::Tailscale => &self.tailscale_addr,
+            Campo::Usuario => &self.username,
+            Campo::Senha => &self.password,
+            Campo::Caminho => &self.caminho,
+            Campo::Upload => &self.upload_path,
+            Campo::SmbShare => &self.smb_share,
+            Campo::SmbLetra => &self.smb_letter,
+            Campo::SmbUsuario => &self.smb_user,
+            Campo::SmbSenha => &self.smb_password,
+        }
+    }
+
+    fn valor_campo_mut(&mut self, campo: Campo) -> &mut String {
+        match campo {
+            Campo::Local => &mut self.local_addr,
+            Campo::Tailscale => &mut self.tailscale_addr,
+            Campo::Usuario => &mut self.username,
+            Campo::Senha => &mut self.password,
+            Campo::Caminho => &mut self.caminho,
+            Campo::Upload => &mut self.upload_path,
+            Campo::SmbShare => &mut self.smb_share,
+            Campo::SmbLetra => &mut self.smb_letter,
+            Campo::SmbUsuario => &mut self.smb_user,
+            Campo::SmbSenha => &mut self.smb_password,
+        }
+    }
+
+    fn focar_campo(&mut self, campo: Campo) {
+        self.campo_ativo = Some(campo);
+        self.marcado = None;
+        self.cursor = self.valor_campo(campo).chars().count();
+    }
+
+    fn campos_da_tela(&self) -> Vec<Campo> {
+        match self.tela {
+            Tela::Conectar => vec![Campo::Local, Campo::Tailscale, Campo::Usuario, Campo::Senha],
+            Tela::Arquivos => {
+                let mut campos = vec![Campo::Caminho, Campo::Upload];
+                if self.smb_avancado {
+                    campos.extend([
+                        Campo::SmbShare,
+                        Campo::SmbLetra,
+                        Campo::SmbUsuario,
+                        Campo::SmbSenha,
+                    ]);
+                }
+                campos
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn tecla(&mut self, evento: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let tecla = &evento.keystroke;
+        if tecla.key == "escape" {
+            self.campo_ativo = None;
+            self.confirmar_energia = None;
+            cx.notify();
+            return;
+        }
+        let Some(campo) = self.campo_ativo else {
+            if tecla.key == "tab" {
+                if let Some(primeiro) = self.campos_da_tela().first().copied() {
+                    self.focar_campo(primeiro);
+                    cx.notify();
+                }
+            }
+            return;
+        };
+        if tecla.key == "tab" {
+            let campos = self.campos_da_tela();
+            if let Some(pos) = campos.iter().position(|c| *c == campo) {
+                let passo = if tecla.modifiers.shift {
+                    campos.len() - 1
+                } else {
+                    1
+                };
+                let proximo = campos[(pos + passo) % campos.len()];
+                self.focar_campo(proximo);
+            }
+            cx.notify();
+            return;
+        }
+        if tecla.key == "enter" {
+            match campo {
+                Campo::Local | Campo::Tailscale | Campo::Usuario | Campo::Senha => {
+                    self.executar(Acao::Entrar, cx)
+                }
+                Campo::Caminho => {
+                    let caminho = self.caminho.clone();
+                    self.comando(json!({"cmd": "files", "path": caminho}));
+                }
+                Campo::Upload => self.executar(Acao::EnviarArquivo, cx),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        let total = self.valor_campo(campo).chars().count();
+        self.cursor = self.cursor.min(total);
+        if tecla.modifiers.control || tecla.modifiers.platform {
+            match tecla.key.as_str() {
+                "v" => {
+                    if let Some(texto) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        let limpo: String =
+                            texto.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+                        let inseridos = limpo.chars().count();
+                        let pos = byte_pos(self.valor_campo(campo), self.cursor);
+                        self.valor_campo_mut(campo).insert_str(pos, &limpo);
+                        self.cursor += inseridos;
+                    }
+                }
+                "c" => {
+                    if !matches!(campo, Campo::Senha | Campo::SmbSenha) {
+                        let texto = self.valor_campo(campo).to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(texto));
+                    }
+                }
+                "x" => {
+                    let texto = std::mem::take(self.valor_campo_mut(campo));
+                    if !matches!(campo, Campo::Senha | Campo::SmbSenha) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(texto));
+                    }
+                    self.cursor = 0;
+                }
+                "a" => self.cursor = total,
+                "backspace" => {
+                    self.valor_campo_mut(campo).clear();
+                    self.cursor = 0;
+                }
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+        match tecla.key.as_str() {
+            "backspace" => {
+                if self.cursor > 0 {
+                    let pos = byte_pos(self.valor_campo(campo), self.cursor - 1);
+                    self.valor_campo_mut(campo).remove(pos);
+                    self.cursor -= 1;
+                }
+            }
+            "delete" => {
+                if self.cursor < total {
+                    let pos = byte_pos(self.valor_campo(campo), self.cursor);
+                    self.valor_campo_mut(campo).remove(pos);
+                }
+            }
+            "left" => self.cursor = self.cursor.saturating_sub(1),
+            "right" => self.cursor = (self.cursor + 1).min(total),
+            "home" => self.cursor = 0,
+            "end" => self.cursor = total,
+            // Texto digitado, acento de tecla morta, CapsLock e
+            // AltGr chegam pelo handler de entrada do sistema,
+            // não por aqui.
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn executar(&mut self, acao: Acao, cx: &mut Context<Self>) {
+        match acao {
+            Acao::Navegar(tela) => {
+                if self.conectado {
+                    self.ir_para(tela);
+                }
+            }
+            Acao::Entrar => {
+                let cmd = json!({
+                    "cmd": "login",
+                    "local_addr": self.local_addr,
+                    "tailscale_addr": self.tailscale_addr,
+                    "username": self.username,
+                    "password": self.password,
+                });
+                self.salvar_config();
+                if self.lembrar_senha && !self.username.is_empty() {
+                    if let Ok(entry) = keyring::Entry::new("farol", &self.username) {
+                        let _ = entry.set_password(&self.password);
+                    }
+                }
+                self.aviso = "Conectando...".into();
+                self.comando(cmd);
+            }
+            Acao::ProcurarRede => {
+                let hint = if self.local_addr.is_empty() {
+                    "192.168.1.1".to_string()
+                } else {
+                    self.local_addr.clone()
+                };
+                self.aviso = "Procurando o servidor na rede local...".into();
+                self.comando(json!({"cmd": "discover", "hint": hint}));
+            }
+            Acao::Exemplo => self.comando(json!({"cmd": "demo"})),
+            Acao::AtualizarPainel => self.atualizar_tudo(),
+            Acao::Energia(acao) => self.confirmar_energia = Some(acao),
+            Acao::ConfirmarEnergia => {
+                if let Some(acao) = self.confirmar_energia.take() {
+                    self.comando(json!({"cmd": "power", "action": acao}));
+                }
+            }
+            Acao::CancelarEnergia => self.confirmar_energia = None,
+            Acao::AppStatus { id, acao } => {
+                self.comando(json!({"cmd": "app_status", "id": id, "action": acao}))
+            }
+            Acao::AppLogs(id) => self.comando(json!({"cmd": "app_logs", "id": id})),
+            Acao::AbrirUrl(url) => abrir_url(&url),
+            Acao::Raiz(caminho) => {
+                self.caminho = caminho.clone();
+                self.comando(json!({"cmd": "files", "path": caminho}));
+            }
+            Acao::VoltarPasta => {
+                let pai = self
+                    .caminho
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .map(|(p, _)| {
+                        if p.is_empty() {
+                            "/".to_string()
+                        } else {
+                            p.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "/".into());
+                self.caminho = pai.clone();
+                self.comando(json!({"cmd": "files", "path": pai}));
+            }
+            Acao::AbrirPasta(caminho) => {
+                self.caminho = caminho.clone();
+                self.comando(json!({"cmd": "files", "path": caminho}));
+            }
+            Acao::BaixarArquivo(caminho) => {
+                self.comando(json!({"cmd": "download", "path": caminho}))
+            }
+            Acao::EscolherArquivo => {
+                let tx = self.msg_tx.clone();
+                std::thread::spawn(move || {
+                    if let Some(caminho) = rfd::FileDialog::new()
+                        .set_title("Escolher arquivo")
+                        .pick_file()
+                    {
+                        let _ = tx.send(Mensagem::EscolhaArquivo(
+                            caminho.to_string_lossy().to_string(),
+                        ));
+                    }
+                });
+            }
+            Acao::EnviarArquivo => {
+                let caminho = std::path::PathBuf::from(self.upload_path.clone());
+                let dir = self.caminho.clone();
+                let tx = self.msg_tx.clone();
+                self.aviso = "Lendo o arquivo para enviar...".into();
+                std::thread::spawn(move || match std::fs::read(&caminho) {
+                    Ok(bytes) => {
+                        let nome = caminho
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "arquivo".into());
+                        let _ = tx.send(Mensagem::Comando(json!({"cmd": "upload", "dir": dir,
+                            "filename": nome,
+                            "base64": farol_core::base64_encode(&bytes)})));
+                    }
+                    Err(e) => {
+                        let _ =
+                            tx.send(Mensagem::Texto(format!("Não deu para ler o arquivo: {e}")));
+                    }
+                });
+            }
+            Acao::SmbFacil => self.tarefa_smb_facil(),
+            Acao::Smb(acao) => {
+                self.salvar_config();
+                self.tarefa_smb(&acao);
+            }
+            Acao::SmbAvancado => self.smb_avancado = !self.smb_avancado,
+            Acao::AbrirExplorer => {
+                if let Some(letra) = self.smb_mapeado.clone() {
+                    abrir_url(&format!("{letra}\\"));
+                }
+            }
+            Acao::Tema => {
+                self.escuro = !self.escuro;
+                self.geracao += 1;
+                self.salvar_config();
+            }
+            Acao::Alternar(nome) => {
+                match nome.as_str() {
+                    "escuro" => self.escuro = !self.escuro,
+                    "bandeja" => {
+                        self.fechar_para_bandeja = !self.fechar_para_bandeja;
+                        self.fechar_bandeja_flag
+                            .store(self.fechar_para_bandeja, Ordering::SeqCst);
+                    }
+                    "reconectar" => self.reconectar = !self.reconectar,
+                    "iniciar" => {
+                        self.iniciar_com_windows = !self.iniciar_com_windows;
+                        if !definir_autostart(self.iniciar_com_windows) {
+                            self.iniciar_com_windows = !self.iniciar_com_windows;
+                            self.aviso = "Não deu para mudar o início com o Windows.".into();
+                        }
+                    }
+                    "lembrar" => {
+                        self.lembrar_senha = !self.lembrar_senha;
+                        if !self.lembrar_senha && !self.username.is_empty() {
+                            if let Ok(entry) = keyring::Entry::new("farol", &self.username) {
+                                let _ = entry.delete_credential();
+                            }
+                        }
+                    }
+                    "smb_persistente" => self.smb_persistent = !self.smb_persistent,
+                    _ => {}
+                }
+                self.salvar_config();
+            }
+            Acao::ProcurarAtualizacao => {
+                self.aviso = "Procurando atualização...".into();
+                self.comando(json!({"cmd": "check_update", "repo": ""}));
+            }
+            Acao::BaixarInstalador => {
+                if !self.baixando_atualizacao && !self.atualizacao_url.is_empty() {
+                    self.baixando_atualizacao = true;
+                    self.aviso = "Baixando o instalador...".into();
+                    baixar_e_abrir_instalador(self.atualizacao_url.clone(), self.msg_tx.clone());
+                }
+            }
+            Acao::SairConta => self.comando(json!({"cmd": "logout"})),
+            Acao::Kofi => abrir_url("https://ko-fi.com/harleynascimento"),
+        }
+        cx.notify();
+    }
+
+    fn tarefa_smb(&mut self, acao: &str) {
+        let unc = farol_core::smb_unc(
+            if self.demo {
+                "http://192.168.1.10"
+            } else {
+                &self.base
+            },
+            &self.smb_share,
+        );
+        let Some(unc) = unc else {
+            self.aviso = "Informe o nome do compartilhamento.".into();
+            return;
+        };
+        let Some(letra) = farol_core::valid_drive_letter(&self.smb_letter) else {
+            self.aviso = "Escolha uma letra de disco de D a Z.".into();
+            return;
+        };
+        let usuario = if self.smb_user.is_empty() {
+            self.username.clone()
+        } else {
+            self.smb_user.clone()
+        };
+        let senha = self.smb_password.clone();
+        let persistente = self.smb_persistent;
+        let acao = acao.to_string();
+        let tx = self.msg_tx.clone();
+        std::thread::spawn(move || {
+            let resultado = executar_smb(&acao, &letra, &unc, &usuario, &senha, persistente);
+            let _ = tx.send(Mensagem::Texto(resultado));
+        });
+    }
+
+    fn tarefa_smb_facil(&mut self) {
+        let letra = ('D'..='Z')
+            .rev()
+            .find(|c| !std::path::Path::new(&format!("{c}:\\")).exists())
+            .unwrap_or('Z');
+        self.smb_letter = letra.to_string();
+        if let Some(nome) = self.caminho.strip_prefix("/media/") {
+            let nome = nome.split('/').next().unwrap_or("").trim();
+            if !nome.is_empty() {
+                self.smb_share = nome.to_string();
+            }
+        }
+        if self.smb_share.trim().is_empty() {
+            self.smb_share = "ZimaOS-HD".into();
+        }
+        if self.smb_user.is_empty() {
+            self.smb_user = self.username.clone();
+        }
+        if self.smb_password.is_empty() {
+            self.smb_password = self.password.clone();
+        }
+        self.salvar_config();
+        self.smb_status = format!(
+            "Mapeando {} como {letra}: e abrindo no Explorer...",
+            self.smb_share
+        );
+        self.tarefa_smb("mapear_e_abrir");
+    }
+
+    fn criar_bandeja(&mut self) {
+        use tray_icon::menu::{Menu, MenuItem};
+        let menu = Menu::new();
+        let abrir = MenuItem::new("Abrir", true, None);
+        let apps = MenuItem::new("Apps", true, None);
+        let sair = MenuItem::new("Sair", true, None);
+        let _ = menu.append(&abrir);
+        let _ = menu.append(&apps);
+        let _ = menu.append(&sair);
+        let rgba = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+            .map(|img| {
+                img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+                    .to_rgba8()
+                    .into_raw()
+            })
+            .unwrap_or_else(|_| {
+                let mut reserva = Vec::with_capacity(32 * 32 * 4);
+                for _ in 0..32 * 32 {
+                    reserva.extend_from_slice(&[11, 126, 164, 255]);
+                }
+                reserva
+            });
+        // O handler age direto na API do Windows, sem depender da
+        // fila da interface. Minimizada na bandeja, a janela pode
+        // não rodar quadro nenhum, e era assim que o Abrir ficava
+        // preso na versão egui. A ação também fica registrada
+        // para a tela de Apps abrir quando o quadro voltar.
+        let id_abrir = abrir.id().clone();
+        let id_apps = apps.id().clone();
+        let id_sair = sair.id().clone();
+        let acao = Arc::clone(&self.tray_acao);
+        let hwnd_menu = Arc::clone(&self.hwnd);
+        let sair_flag = Arc::clone(&self.sair_de_verdade);
+        tray_icon::menu::MenuEvent::set_event_handler(Some(
+            move |evento: tray_icon::menu::MenuEvent| {
+                if evento.id == id_abrir {
+                    acao.store(1, Ordering::SeqCst);
+                    restaurar_janela(hwnd_menu.load(Ordering::SeqCst));
+                } else if evento.id == id_apps {
+                    acao.store(2, Ordering::SeqCst);
+                    restaurar_janela(hwnd_menu.load(Ordering::SeqCst));
+                } else if evento.id == id_sair {
+                    acao.store(3, Ordering::SeqCst);
+                    sair_flag.store(true, Ordering::SeqCst);
+                    fechar_janela(hwnd_menu.load(Ordering::SeqCst));
+                }
+            },
+        ));
+        let acao_icone = Arc::clone(&self.tray_acao);
+        let hwnd_icone = Arc::clone(&self.hwnd);
+        tray_icon::TrayIconEvent::set_event_handler(Some(move |evento| {
+            if matches!(
+                evento,
+                tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } | tray_icon::TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                }
+            ) {
+                acao_icone.store(1, Ordering::SeqCst);
+                restaurar_janela(hwnd_icone.load(Ordering::SeqCst));
+            }
+        }));
+        if let Ok(icon) = tray_icon::Icon::from_rgba(rgba, 32, 32) {
+            self.bandeja = tray_icon::TrayIconBuilder::new()
+                .with_menu(Box::new(menu))
+                .with_tooltip("Farol")
+                .with_icon(icon)
+                .build()
+                .ok();
+        }
+        if self.bandeja.is_none() {
+            // Sem ícone na bandeja, fechar para a bandeja
+            // prenderia a janela sem volta. Melhor fechar de
+            // verdade e avisar.
+            self.fechar_para_bandeja = false;
+            self.fechar_bandeja_flag.store(false, Ordering::SeqCst);
+            self.aviso = "Não deu para criar o ícone na bandeja. Fechar vai fechar o Farol.".into();
+        }
+    }
+
+    // Chamado pelo relógio da interface a cada 50 ms: recebe
+    // respostas, ações da bandeja e o minimizar da abertura.
+    fn pulso(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut mudou = self.receber();
+        if self.hwnd.load(Ordering::SeqCst) == 0 {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.hwnd.store(win32.hwnd.get(), Ordering::SeqCst);
+                }
+            }
+        }
+        if self.minimizar_pendente > 0 {
+            self.minimizar_pendente -= 1;
+            if self.minimizar_pendente == 0
+                && self.hwnd.load(Ordering::SeqCst) != 0
+                && !janela_escondida(self.hwnd.load(Ordering::SeqCst))
+            {
+                self.minimizar_pendente = 20;
+            }
+            let hwnd = self.hwnd.load(Ordering::SeqCst);
+            if hwnd != 0 {
+                // Estilo de ferramenta primeiro, para não nascer
+                // botão na barra de tarefas, depois esconder de
+                // verdade, sem moldura fantasma.
+                ajustar_barra_tarefas(hwnd, false);
+                esconder_janela(hwnd);
+                if janela_escondida(hwnd) {
+                    self.minimizar_pendente = 0;
+                }
+            }
+        }
+        let hwnd_atual = self.hwnd.load(Ordering::SeqCst);
+        if hwnd_atual != 0
+            && self.fechar_para_bandeja
+            && self.bandeja.is_some()
+            && janela_minimizada(hwnd_atual)
+            && !janela_escondida(hwnd_atual)
+        {
+            // Minimizar pelo botão da barra também some de
+            // verdade para a bandeja, sem moldura fantasma.
+            ajustar_barra_tarefas(hwnd_atual, false);
+            esconder_janela(hwnd_atual);
+        }
+        if hwnd_atual != 0 && self.barra_titulo_escuro != Some(self.escuro) {
+            aplicar_tema_barra_titulo(hwnd_atual, self.escuro);
+            self.barra_titulo_escuro = Some(self.escuro);
+        }
+        match self.tray_acao.swap(0, Ordering::SeqCst) {
+            1 => mudou = true,
+            2 if self.conectado => {
+                self.ir_para(Tela::Apps);
+                mudou = true;
+            }
+            3 => {
+                self.sair_de_verdade.store(true, Ordering::SeqCst);
+                window.remove_window();
+            }
+            _ => {}
+        }
+        if mudou {
+            cx.notify();
+        }
+    }
+}
+
+fn byte_pos(texto: &str, indice_chars: usize) -> usize {
+    texto
+        .char_indices()
+        .nth(indice_chars)
+        .map(|(pos, _)| pos)
+        .unwrap_or(texto.len())
+}
+
+fn abrir_url(url: &str) {
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
+}
+
+// Baixa o instalador da release para Downloads e abre ele para
+// a pessoa confirmar. Nada é instalado em silêncio.
+fn baixar_e_abrir_instalador(url: String, tx: Sender<Mensagem>) {
+    std::thread::spawn(move || {
+        let resultado = (|| -> Result<std::path::PathBuf, String> {
+            let nome = url
+                .rsplit('/')
+                .next()
+                .filter(|n| n.ends_with(".exe") && !n.contains(".."))
+                .unwrap_or("farol-instalador.exe")
+                .to_string();
+            let pasta = std::env::home_dir()
+                .map(|h| h.join("Downloads"))
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            std::fs::create_dir_all(&pasta)
+                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+            let destino = pasta.join(nome);
+            let resposta = ureq::get(&url)
+                .set("User-Agent", "farol")
+                .call()
+                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+            let mut leitor = resposta.into_reader();
+            let mut arquivo = std::fs::File::create(&destino)
+                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+            let baixados = std::io::copy(&mut leitor, &mut arquivo)
+                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+            if baixados == 0 {
+                return Err("Não deu para baixar o instalador: arquivo vazio.".into());
+            }
+            Ok(destino)
+        })();
+        let mensagem = match resultado {
+            Ok(destino) => match std::process::Command::new(&destino).spawn() {
+                Ok(_) => format!(
+                    "Instalador baixado para {} e aberto. Confirme a instalação na janela dele.",
+                    destino.display()
+                ),
+                Err(e) => format!(
+                    "Instalador baixado para {}, mas não abriu sozinho: {e}. Abra ele pela pasta Downloads.",
+                    destino.display()
+                ),
+            },
+            Err(e) => e,
+        };
+        let _ = tx.send(Mensagem::Texto(mensagem));
+    });
+}
+
+fn executar_smb(
+    acao: &str,
+    letra: &str,
+    unc: &str,
+    usuario: &str,
+    senha: &str,
+    persistente: bool,
+) -> String {
+    let mut cmd = std::process::Command::new("net");
+    match acao {
+        "mapear" | "mapear_e_abrir" => {
+            cmd.arg("use").arg(letra).arg(unc);
+            if !usuario.is_empty() {
+                cmd.arg(format!("/user:{usuario}"));
+                if !senha.is_empty() {
+                    cmd.arg(senha);
+                }
+            }
+            cmd.arg(if persistente {
+                "/persistent:yes"
+            } else {
+                "/persistent:no"
+            });
+        }
+        "desmapear" => {
+            cmd.arg("use").arg(letra).arg("/delete").arg("/y");
+        }
+        _ => {
+            cmd.arg("use").arg(letra);
+        }
+    }
+    match cmd.output() {
+        Ok(saida) => {
+            let texto = String::from_utf8_lossy(&saida.stdout).trim().to_string();
+            let erro = String::from_utf8_lossy(&saida.stderr).trim().to_string();
+            if saida.status.success() {
+                match acao {
+                    "mapear_e_abrir" => {
+                        abrir_url(&format!("{letra}\\"));
+                        format!("Disco {letra} mapeado para {unc} e aberto no Explorer.")
+                    }
+                    "mapear" => format!("Disco {letra} mapeado para {unc}."),
+                    "desmapear" => format!("Disco {letra} desmapeado."),
+                    _ => {
+                        if texto.is_empty() {
+                            format!("Disco {letra} sem mapeamento.")
+                        } else {
+                            texto
+                        }
+                    }
+                }
+            } else if erro.contains("85") || texto.contains("85") {
+                format!("A letra {letra} já está em uso. Escolha outra letra.")
+            } else if erro.contains("1219") || texto.contains("1219") {
+                "O Windows já tem outra credencial para este servidor. Desmapeie o disco antigo ou use o mesmo usuário.".into()
+            } else if erro.contains("1326") || texto.contains("1326") {
+                "Usuário ou senha do SMB não conferem.".into()
+            } else {
+                let detalhe = if erro.is_empty() { texto } else { erro };
+                format!("Não deu para concluir o SMB: {detalhe}")
+            }
+        }
+        Err(e) => format!("Não deu para chamar o Windows para o SMB: {e}"),
+    }
+}
+
+fn definir_autostart(ligar: bool) -> bool {
+    if ligar {
+        if let Ok(exe) = std::env::current_exe() {
+            let valor = format!("\"{}\" --minimized", exe.display());
+            return std::process::Command::new("reg")
+                .args([
+                    "add",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                    "/v",
+                    "Farol",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &valor,
+                    "/f",
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        }
+        false
+    } else {
+        std::process::Command::new("reg")
+            .args([
+                "delete",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "/v",
+                "Farol",
+                "/f",
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+}
+
+// Tira ou devolve o botão da barra de tarefas sem esconder a
+// janela: minimizada com estilo de janela de ferramenta, ela
+// some da barra, mas o loop de mensagens continua vivo e o
+// menu da bandeja responde.
+fn ajustar_barra_tarefas(hwnd: isize, mostrar: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, indice: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, indice: i32, valor: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            depois: isize,
+            x: i32,
+            y: i32,
+            largura: i32,
+            altura: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    unsafe {
+        let atual = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let novo = if mostrar {
+            (atual & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        } else {
+            (atual | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        };
+        if novo != atual {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, novo);
+            SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+fn mostrar_janela(hwnd: isize, comando: i32) {
+    extern "system" {
+        fn ShowWindow(hwnd: isize, comando: i32) -> i32;
+    }
+    unsafe {
+        ShowWindow(hwnd, comando);
+    }
+}
+
+// Esconder de verdade, não minimizar: janela GPUI minimizada
+// pode deixar moldura transparente fantasma sobre a área de
+// trabalho, capturando clique, que só some encerrando o
+// processo. SW_HIDE tira a janela inteira da tela. O menu da
+// bandeja age direto na API do Windows e o relógio da
+// interface roda fora do quadro da janela, então esconder não
+// prende a volta como prendia no egui.
+fn esconder_janela(hwnd: isize) {
+    const SW_HIDE: i32 = 0;
+    mostrar_janela(hwnd, SW_HIDE);
+}
+
+fn janela_escondida(hwnd: isize) -> bool {
+    extern "system" {
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+    unsafe { IsWindowVisible(hwnd) == 0 }
+}
+
+fn janela_minimizada(hwnd: isize) -> bool {
+    extern "system" {
+        fn IsIconic(hwnd: isize) -> i32;
+    }
+    unsafe { IsIconic(hwnd) != 0 }
+}
+
+static PLACEMENT_PRONTO: AtomicBool = AtomicBool::new(false);
+
+// Restaura direto na API do Windows: devolver o estilo normal,
+// desminimizar mostrando, trazer para frente e focar. Na
+// primeira restauração depois de nascer escondido, o GPUI
+// ainda não aplicou tamanho e posição, então a janela é
+// centrada em 880 por 560 na escala da tela aqui.
+fn restaurar_janela(hwnd: isize) {
+    let hwnd = if hwnd == 0 { encontrar_janela() } else { hwnd };
+    if hwnd == 0 {
+        return;
+    }
+    ajustar_barra_tarefas(hwnd, true);
+    const SW_RESTORE: i32 = 9;
+    const SW_SHOW: i32 = 5;
+    extern "system" {
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+        fn SetFocus(hwnd: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            depois: isize,
+            x: i32,
+            y: i32,
+            largura: i32,
+            altura: i32,
+            flags: u32,
+        ) -> i32;
+        fn GetSystemMetrics(indice: i32) -> i32;
+        fn GetDpiForWindow(hwnd: isize) -> u32;
+    }
+    if janela_minimizada(hwnd) {
+        mostrar_janela(hwnd, SW_RESTORE);
+    } else {
+        mostrar_janela(hwnd, SW_SHOW);
+    }
+    unsafe {
+        if !PLACEMENT_PRONTO.swap(true, Ordering::SeqCst) {
+            let dpi = GetDpiForWindow(hwnd);
+            let escala = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            let largura = (880.0 * escala) as i32;
+            let altura = (560.0 * escala) as i32;
+            let tela_l = GetSystemMetrics(0);
+            let tela_a = GetSystemMetrics(1);
+            SetWindowPos(
+                hwnd,
+                0,
+                ((tela_l - largura) / 2).max(0),
+                ((tela_a - altura) / 2).max(0),
+                largura,
+                altura,
+                0x0004,
+            );
+        }
+        // Topo temporário contorna a trava de primeiro plano
+        // do Windows sem deixar a janela sempre no topo.
+        const HWND_TOPMOST: isize = -1;
+        const HWND_NOTOPMOST: isize = -2;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+    }
+}
+
+fn fechar_janela(hwnd: isize) {
+    let hwnd = if hwnd == 0 { encontrar_janela() } else { hwnd };
+    if hwnd == 0 {
+        return;
+    }
+    const WM_CLOSE: u32 = 0x0010;
+    extern "system" {
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    unsafe {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+// Barra de título seguindo o tema do app, não o do sistema:
+// o GPUI só segue o tema do Windows, então com sistema claro e
+// Farol escuro a barra destoava. DWMWA_USE_IMMERSIVE_DARK_MODE
+// vale do Windows 10 1903 em diante, com o número antigo 19
+// como reserva. Cor da barra e do texto são do Windows 11 e
+// simplesmente não pegam onde não existem.
+fn aplicar_tema_barra_titulo(hwnd: isize, escuro: bool) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            atributo: u32,
+            valor: *const std::ffi::c_void,
+            tamanho: u32,
+        ) -> i32;
+    }
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: isize,
+            depois_de: isize,
+            x: i32,
+            y: i32,
+            largura: i32,
+            altura: i32,
+            bandeiras: u32,
+        ) -> i32;
+    }
+    let tema = tema_de(escuro);
+    let escuro_i32: i32 = if escuro { 1 } else { 0 };
+    // COLORREF é BGR, o inverso do RGB usado no resto do app.
+    let bgr = |cor: u32| -> u32 { ((cor & 0xff) << 16) | (cor & 0xff00) | ((cor >> 16) & 0xff) };
+    let cor_barra = bgr(tema.fundo2);
+    let cor_texto = bgr(tema.texto);
+    unsafe {
+        let r = DwmSetWindowAttribute(
+            hwnd,
+            20,
+            &escuro_i32 as *const i32 as *const std::ffi::c_void,
+            4,
+        );
+        if r != 0 {
+            DwmSetWindowAttribute(
+                hwnd,
+                19,
+                &escuro_i32 as *const i32 as *const std::ffi::c_void,
+                4,
+            );
+        }
+        DwmSetWindowAttribute(
+            hwnd,
+            35,
+            &cor_barra as *const u32 as *const std::ffi::c_void,
+            4,
+        );
+        DwmSetWindowAttribute(
+            hwnd,
+            36,
+            &cor_texto as *const u32 as *const std::ffi::c_void,
+            4,
+        );
+        // SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER e SWP_FRAMECHANGED
+        // para a barra redesenhar na hora.
+        SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0004 | 0x0020);
+    }
+}
+
+fn encontrar_janela() -> isize {
+    extern "system" {
+        fn FindWindowW(classe: *const u16, titulo: *const u16) -> isize;
+    }
+    let titulo: Vec<u16> = "Farol\0".encode_utf16().collect();
+    unsafe { FindWindowW(std::ptr::null(), titulo.as_ptr()) }
+}
+
+// Instância única: abrir o exe de novo com uma instância na
+// bandeja traz a janela de volta em vez de abrir outra.
+fn restaurar_instancia_existente() -> bool {
+    extern "system" {
+        fn CreateMutexW(atributos: isize, dono: i32, nome: *const u16) -> isize;
+        fn GetLastError() -> u32;
+    }
+    let nome_mutex: Vec<u16> = "FarolInstanciaUnica\0".encode_utf16().collect();
+    unsafe {
+        // O identificador fica aberto de propósito durante a
+        // vida do processo, é ele que marca a instância.
+        let mutex = CreateMutexW(0, 0, nome_mutex.as_ptr());
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        if mutex != 0 && GetLastError() == ERROR_ALREADY_EXISTS {
+            // A primeira instância pode ainda estar subindo:
+            // espera a janela aparecer antes de desistir.
+            for _ in 0..30 {
+                if encontrar_janela() != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            restaurar_janela(0);
+            return true;
+        }
+    }
+    false
+}
+
+impl Farol {
+    fn tema(&self) -> Tema {
+        tema_de(self.escuro)
+    }
+
+    fn entrada(
+        &self,
+        nome: &'static str,
+        indice: u64,
+        duracao_ms: u64,
+        conteudo: Div,
+    ) -> AnyElement {
+        let id = ElementId::NamedInteger(
+            nome.into(),
+            self.geracao * 10_000 + self.tela.indice() * 1_000 + indice,
+        );
+        conteudo
+            .with_animation(
+                id,
+                Animation::new(Duration::from_millis(duracao_ms)).with_easing(ease_out_quint()),
+                |el, delta| el.relative().top(px((1.0 - delta) * 10.0)).opacity(delta),
+            )
+            .into_any_element()
+    }
+
+    fn botao(
+        &self,
+        cx: &mut Context<Self>,
+        id: SharedString,
+        rotulo: impl Into<SharedString>,
+        primario: bool,
+        acao: Acao,
+        desabilitado: bool,
+    ) -> AnyElement {
+        let tema = self.tema();
+        let rotulo = rotulo.into();
+        let base = div()
+            .id(id)
+            .rounded(px(13.0))
+            .px(px(16.0))
+            .py(px(10.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .font_weight(FontWeight::BOLD)
+            .child(rotulo);
+        let estilizado = if primario {
+            base.bg(degrade(90.0, tema.azul, 0x0aa06e))
+                .text_color(rgb(0xffffff))
+                .shadow_md()
+                .relative()
+                .hover(|s| s.shadow_lg().opacity(0.94).top(px(-1.0)))
+                .active(|s| s.opacity(0.85).top(px(1.0)))
+        } else {
+            base.bg(rgb(tema.cartao2))
+                .border_1()
+                .border_color(rgb(tema.borda))
+                .text_color(rgb(tema.texto))
+                .relative()
+                .hover(|s| {
+                    s.bg(rgb(tema.hover))
+                        .border_color(rgb(tema.borda_hover))
+                        .shadow_md()
+                        .top(px(-1.0))
+                })
+                .active(|s| s.opacity(0.85).top(px(1.0)))
+        };
+        if desabilitado {
+            estilizado.opacity(0.45).into_any_element()
+        } else {
+            estilizado
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.executar(acao.clone(), cx)))
+                .into_any_element()
+        }
+    }
+
+    fn botao_pequeno(
+        &self,
+        cx: &mut Context<Self>,
+        id: SharedString,
+        rotulo: impl Into<SharedString>,
+        primario: bool,
+        acao: Acao,
+    ) -> AnyElement {
+        let tema = self.tema();
+        let rotulo = rotulo.into();
+        let base = div()
+            .id(id)
+            .rounded(px(10.0))
+            .px(px(11.0))
+            .py(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::BOLD)
+            .child(rotulo);
+        let estilizado = if primario {
+            base.bg(degrade(90.0, tema.azul, 0x0aa06e))
+                .text_color(rgb(0xffffff))
+                .shadow_md()
+                .relative()
+                .hover(|s| s.shadow_lg().opacity(0.94).top(px(-1.0)))
+                .active(|s| s.opacity(0.85).top(px(1.0)))
+        } else {
+            base.bg(rgb(tema.cartao2))
+                .border_1()
+                .border_color(rgb(tema.borda))
+                .text_color(rgb(tema.texto))
+                .relative()
+                .hover(|s| {
+                    s.bg(rgb(tema.hover))
+                        .border_color(rgb(tema.borda_hover))
+                        .shadow_md()
+                        .top(px(-1.0))
+                })
+                .active(|s| s.opacity(0.85).top(px(1.0)))
+        };
+        estilizado
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.executar(acao.clone(), cx)))
+            .into_any_element()
+    }
+
+    fn cartao(&self, filhos: Vec<AnyElement>) -> Div {
+        let tema = self.tema();
+        div()
+            .w_full()
+            .bg(degrade(160.0, tema.cartao2, tema.cartao))
+            .border_1()
+            .border_color(rgb(tema.borda))
+            .rounded(px(16.0))
+            .shadow_lg()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .relative()
+            .hover(|s| {
+                s.border_color(rgb(tema.borda_hover))
+                    .shadow_xl()
+                    .top(px(-1.0))
+            })
+            .children(filhos)
+    }
+
+    fn texto_suave(&self, texto: impl Into<SharedString>, tamanho: f32) -> AnyElement {
+        let tema = self.tema();
+        div()
+            .text_size(px(tamanho))
+            .text_color(rgb(tema.suave))
+            .child(texto.into())
+            .into_any_element()
+    }
+
+    fn texto_forte(&self, texto: impl Into<SharedString>, tamanho: f32) -> AnyElement {
+        let tema = self.tema();
+        div()
+            .text_size(px(tamanho))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(tema.texto))
+            .child(texto.into())
+            .into_any_element()
+    }
+
+    fn barra_animada(&self, indice: u64, fracao: f32, altura: f32) -> AnyElement {
+        let tema = self.tema();
+        let id = ElementId::NamedInteger(
+            "barra-animada".into(),
+            self.geracao * 10_000 + self.tela.indice() * 1_000 + indice,
+        );
+        div()
+            .w_full()
+            .with_animation(
+                id,
+                Animation::new(Duration::from_millis(900)).with_easing(ease_out_quint()),
+                move |el, delta| {
+                    el.w_full()
+                        .h(px(altura))
+                        .rounded_full()
+                        .bg(rgb(tema.trilha))
+                        .child(
+                            div()
+                                .w(gpui::relative(fracao.clamp(0.0, 1.0) * delta))
+                                .h(px(altura))
+                                .rounded_full()
+                                .bg(degrade(90.0, tema.azul, tema.verde)),
+                        )
+                },
+            )
+            .into_any_element()
+    }
+
+    fn campo(
+        &self,
+        cx: &mut Context<Self>,
+        campo: Campo,
+        rotulo: &'static str,
+        dica: &'static str,
+        senha: bool,
+    ) -> AnyElement {
+        let tema = self.tema();
+        let ativo = self.campo_ativo == Some(campo);
+        let valor = self.valor_campo(campo);
+        let total_chars = valor.chars().count();
+        let cursor_pos = if ativo {
+            self.cursor.min(total_chars)
+        } else {
+            total_chars
+        };
+        // Janela de 46 caracteres ao redor do cursor, para
+        // editar texto longo sem ficar às cegas.
+        let inicio = cursor_pos
+            .saturating_sub(40)
+            .min(total_chars.saturating_sub(46));
+        let trecho: String = valor.chars().skip(inicio).take(46).collect();
+        let exibido = if valor.is_empty() {
+            dica.to_string()
+        } else if senha {
+            "●".repeat(trecho.chars().count())
+        } else {
+            trecho
+        };
+        let corte = if valor.is_empty() {
+            exibido.chars().count()
+        } else {
+            cursor_pos - inicio
+        };
+        let antes: String = exibido.chars().take(corte).collect();
+        let depois: String = exibido.chars().skip(corte).collect();
+        let entidade = cx.entity();
+        let foco = self.focus.clone();
+        let cursor: AnyElement = if ativo {
+            div()
+                .w(px(2.0))
+                .h(px(17.0))
+                .rounded_full()
+                .bg(rgb(tema.azul))
+                .with_animation(
+                    "cursor-campo",
+                    Animation::new(Duration::from_millis(1060))
+                        .repeat()
+                        .with_easing(ease_in_out),
+                    |el, delta| {
+                        let pulso = 1.0 - (2.0 * delta - 1.0).abs();
+                        el.opacity(0.15 + 0.85 * pulso)
+                    },
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(tema.suave))
+                    .child(rotulo),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("campo-{campo:?}")))
+                    .w_full()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(if ativo { tema.azul } else { tema.borda }))
+                    .bg(rgb(tema.campo))
+                    .px(px(13.0))
+                    .py(px(11.0))
+                    .text_size(px(14.0))
+                    .text_color(rgb(if valor.is_empty() {
+                        tema.suave
+                    } else {
+                        tema.texto
+                    }))
+                    .shadow_md()
+                    .hover(|s| s.border_color(rgb(tema.borda_hover)))
+                    .cursor_text()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focar_campo(campo);
+                        window.focus(&this.focus);
+                        cx.notify();
+                    }))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(1.0))
+                    .child(antes)
+                    .child(cursor)
+                    .child(depois)
+                    .when(ativo, |el| {
+                        el.child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    window.handle_input(
+                                        &foco,
+                                        ElementInputHandler::new(bounds, entidade),
+                                        cx,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn interruptor(
+        &self,
+        cx: &mut Context<Self>,
+        nome: &'static str,
+        rotulo: &'static str,
+        ligado: bool,
+    ) -> AnyElement {
+        let tema = self.tema();
+        let acao = Acao::Alternar(nome.to_string());
+        div()
+            .id(SharedString::from(format!("interruptor-{nome}")))
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .rounded(px(12.0))
+            .px(px(10.0))
+            .py(px(9.0))
+            .hover(|s| s.bg(rgb(tema.hover)).shadow_md())
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.executar(acao.clone(), cx)))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(tema.texto))
+                    .child(rotulo),
+            )
+            .child(
+                div()
+                    .w(px(46.0))
+                    .h(px(26.0))
+                    .rounded_full()
+                    .bg(if ligado {
+                        degrade(90.0, tema.azul, tema.verde)
+                    } else {
+                        degrade(90.0, tema.trilha, tema.trilha)
+                    })
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded_full()
+                            .bg(rgb(0xffffff))
+                            .shadow_lg()
+                            .with_animation(
+                                ElementId::NamedInteger(
+                                    SharedString::from(format!("interruptor-bola-{nome}")),
+                                    u64::from(ligado),
+                                ),
+                                Animation::new(Duration::from_millis(240))
+                                    .with_easing(ease_out_quint()),
+                                move |el, delta| {
+                                    let de = if ligado { 3.0 } else { 23.0 };
+                                    let para = if ligado { 23.0 } else { 3.0 };
+                                    el.left(px(de + (para - de) * delta))
+                                },
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn icone_app(&mut self, app: &Value, titulo: &str, tamanho: f32) -> AnyElement {
+        if let Some(url) = app["icon_url"].as_str() {
+            if let Some(imagem) = self.icones.get(url).cloned() {
+                return img(imagem)
+                    .w(px(tamanho))
+                    .h(px(tamanho))
+                    .rounded(px(12.0))
+                    .shadow_md()
+                    .into_any_element();
+            }
+            if self.icones_pendentes.insert(url.to_string()) {
+                let url = url.to_string();
+                let tx = self.msg_tx.clone();
+                std::thread::spawn(move || {
+                    if let Ok(resp) = ureq::get(&url).call() {
+                        let mut bytes = Vec::new();
+                        use std::io::Read;
+                        if resp
+                            .into_reader()
+                            .take(2_000_000)
+                            .read_to_end(&mut bytes)
+                            .is_ok()
+                        {
+                            let _ = tx.send(Mensagem::Icone(url, bytes));
+                        }
+                    }
+                });
+            }
+        }
+        let cores = [0x7c3aed, 0x2563eb, 0x0aa06e, 0xd97706, 0x0b7ea4];
+        let cor = cores[titulo.len() % cores.len()];
+        div()
+            .w(px(tamanho))
+            .h(px(tamanho))
+            .rounded(px(12.0))
+            .bg(degrade(140.0, cor, 0x123a52))
+            .shadow_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(18.0))
+            .font_weight(FontWeight::EXTRA_BOLD)
+            .text_color(rgb(0xffffff))
+            .child(titulo.chars().next().unwrap_or('A').to_string())
+            .into_any_element()
+    }
+
+    fn ponto_estado(&self, ligado: bool) -> AnyElement {
+        let tema = self.tema();
+        div()
+            .w(px(8.0))
+            .h(px(8.0))
+            .rounded_full()
+            .bg(rgb(if ligado { tema.verde } else { tema.vermelho }))
+            .shadow_md()
+            .into_any_element()
+    }
+
+    fn medidor(
+        &self,
+        indice: u64,
+        rotulo: &'static str,
+        valor: Option<f32>,
+        sufixo: &'static str,
+        detalhe: String,
+        fracao: Option<f32>,
+    ) -> AnyElement {
+        let tema = self.tema();
+        let id = ElementId::NamedInteger(
+            "medidor".into(),
+            self.geracao * 10_000 + self.tela.indice() * 1_000 + indice,
+        );
+        div()
+            .flex_1()
+            .with_animation(
+                id,
+                Animation::new(Duration::from_millis(600 + indice * 90))
+                    .with_easing(ease_out_quint()),
+                move |el, delta| {
+                    let numero = match valor {
+                        Some(v) => format!("{:.0}{}", v * delta, sufixo),
+                        None => "sem dados".to_string(),
+                    };
+                    el.relative()
+                        .top(px((1.0 - delta) * 10.0))
+                        .opacity(delta)
+                        .child(
+                            div()
+                                .h(px(104.0))
+                                .bg(degrade(160.0, tema.cartao2, tema.cartao))
+                                .border_1()
+                                .border_color(rgb(tema.borda))
+                                .rounded(px(15.0))
+                                .shadow_lg()
+                                .p(px(13.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .hover(|s| {
+                                    s.bg(degrade(160.0, tema.hover, tema.cartao))
+                                        .border_color(rgb(tema.borda_hover))
+                                        .shadow_xl()
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(tema.suave))
+                                        .child(rotulo),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(25.0))
+                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                        .text_color(rgb(tema.texto))
+                                        .child(numero),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(tema.suave))
+                                        .child(detalhe.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(3.0))
+                                        .w_full()
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .bg(rgb(tema.trilha))
+                                        .child(
+                                            div()
+                                                .w(gpui::relative(
+                                                    fracao.unwrap_or(0.0).clamp(0.0, 1.0) * delta,
+                                                ))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(degrade(90.0, tema.azul, tema.verde)),
+                                        ),
+                                ),
+                        )
+                },
+            )
+            .into_any_element()
+    }
+
+    fn tela_conectar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tema = self.tema();
+        let cartao = self.cartao(vec![
+            self.texto_forte("Conectar ao servidor", 19.0),
+            self.texto_suave(
+                "Em casa pela rede local, fora de casa pelo Tailscale. O app tenta o endereço local primeiro e cai para o Tailscale sozinho.",
+                13.0,
+            ),
+            self.campo(cx, Campo::Local, "Endereço na rede local", "192.168.1.10", false),
+            self.campo(
+                cx,
+                Campo::Tailscale,
+                "Endereço no Tailscale",
+                "servidor.exemplo.ts.net",
+                false,
+            ),
+            self.campo(cx, Campo::Usuario, "Usuário", "usuário", false),
+            self.campo(cx, Campo::Senha, "Senha", "senha", true),
+            self.interruptor(
+                cx,
+                "lembrar",
+                "Guardar a senha no cofre do Windows",
+                self.lembrar_senha,
+            ),
+            div()
+                .flex()
+                .gap(px(10.0))
+                .child(self.botao(
+                    cx,
+                    "entrar".into(),
+                    "Entrar",
+                    true,
+                    Acao::Entrar,
+                    self.ocupado,
+                ))
+                .child(self.botao(
+                    cx,
+                    "procurar-rede".into(),
+                    "Procurar na rede local",
+                    false,
+                    Acao::ProcurarRede,
+                    self.ocupado,
+                ))
+                .child(self.botao(
+                    cx,
+                    "exemplo".into(),
+                    "Ver com dados de exemplo",
+                    false,
+                    Acao::Exemplo,
+                    self.ocupado,
+                ))
+                .into_any_element(),
+        ]);
+        let _ = tema;
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(600.0))
+                    .child(self.entrada("conectar", 0, 850, cartao)),
+            )
+            .into_any_element()
+    }
+
+    fn tela_painel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tema = self.tema();
+        let Some(dash) = self.dashboard.clone() else {
+            return self.entrada(
+                "painel-carregando",
+                0,
+                700,
+                self.cartao(vec![self.texto_suave("Carregando o painel...", 14.0)]),
+            );
+        };
+        let cpu = texto_numero(&dash, "cpu_percent").map(|v| v as f32);
+        let mem_usado = texto_numero(&dash, "mem_used_bytes");
+        let mem_total = texto_numero(&dash, "mem_total_bytes");
+        let mem_pct = match (mem_usado, mem_total) {
+            (Some(u), Some(t)) if t > 0.0 => Some((u / t * 100.0) as f32),
+            _ => None,
+        };
+        let temp = texto_numero(&dash, "temp_celsius").map(|v| v as f32);
+        let down = texto_numero(&dash, "net_down_bps").unwrap_or(0.0) / 1_000_000.0;
+        let up = texto_numero(&dash, "net_up_bps").unwrap_or(0.0) / 1_000_000.0;
+        let medidores = div()
+            .flex()
+            .gap(px(11.0))
+            .child(self.medidor(
+                0,
+                "CPU",
+                cpu,
+                "%",
+                "uso agora".into(),
+                cpu.map(|v| v / 100.0),
+            ))
+            .child(self.medidor(
+                1,
+                "MEMÓRIA",
+                mem_pct,
+                "%",
+                format!("{} de {}", gb(mem_usado), gb(mem_total)),
+                mem_pct.map(|v| v / 100.0),
+            ))
+            .child(self.medidor(
+                2,
+                "TEMPERATURA",
+                temp,
+                "°C",
+                if temp.is_some() {
+                    "normal".into()
+                } else {
+                    "sem sensor".into()
+                },
+                temp.map(|v| v / 100.0),
+            ))
+            .child(self.medidor(
+                3,
+                "REDE Mb/s",
+                Some(down as f32),
+                "",
+                format!("sobe {up:.0} Mb/s"),
+                Some((down / 100.0).min(1.0) as f32),
+            ))
+            .into_any_element();
+
+        let apps = self.apps.clone();
+        let rodando: Vec<Value> = apps
+            .iter()
+            .filter(|a| a["running"] == true)
+            .take(5)
+            .cloned()
+            .collect();
+        let mut linhas: Vec<AnyElement> = vec![self.texto_forte("Apps rodando", 15.0)];
+        if rodando.is_empty() {
+            linhas.push(self.texto_suave("Nenhum app rodando agora.", 13.0));
+        }
+        for (i, app) in rodando.iter().enumerate() {
+            let titulo = app["title"].as_str().unwrap_or("App").to_string();
+            let url = app["web_url"].as_str().map(str::to_string);
+            let mut linha = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded(px(9.0))
+                .px(px(7.0))
+                .py(px(7.0))
+                .hover(|s| s.bg(rgb(tema.hover)).shadow_md())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(self.ponto_estado(true))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(rgb(tema.texto))
+                                .child(truncar(&titulo, 24)),
+                        ),
+                );
+            if let Some(url) = url {
+                linha = linha.child(self.botao_pequeno(
+                    cx,
+                    SharedString::from(format!("painel-abrir-{i}")),
+                    "Abrir",
+                    false,
+                    Acao::AbrirUrl(url),
+                ));
+            }
+            if i + 1 < rodando.len() {
+                linha = linha.border_b_1().border_color(rgb(tema.borda));
+            }
+            linhas.push(self.entrada("painel-app", i as u64, 900 + i as u64 * 110, linha));
+        }
+        let cartao_apps = self.entrada(
+            "painel-apps",
+            0,
+            1250,
+            div().flex_1().child(self.cartao(linhas)),
+        );
+
+        let disks = dash["disks"].as_array().cloned().unwrap_or_default();
+        let mut disco_filhos: Vec<AnyElement> = vec![
+            self.texto_forte("Armazenamento", 15.0),
+            self.texto_suave(
+                if disks.is_empty() {
+                    "Sem dados de disco.".to_string()
+                } else {
+                    disks
+                        .first()
+                        .and_then(|d| d["health"].as_str())
+                        .map(|h| format!("Saúde: {h}"))
+                        .unwrap_or_else(|| "Armazenamento do servidor".into())
+                },
+                12.0,
+            ),
+        ];
+        for (indice_disco, disk) in disks.iter().enumerate() {
+            let usado = texto_numero(disk, "used_bytes");
+            let total = texto_numero(disk, "total_bytes");
+            let fracao = match (usado, total) {
+                (Some(u), Some(t)) if t > 0.0 => (u / t) as f32,
+                _ => 0.0,
+            };
+            disco_filhos.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(self.texto_forte(
+                        format!(
+                            "{}: {} de {}",
+                            disk["name"].as_str().unwrap_or("Disco"),
+                            gb(usado),
+                            gb(total)
+                        ),
+                        13.0,
+                    ))
+                    .child(self.barra_animada(50 + indice_disco as u64, fracao, 9.0))
+                    .into_any_element(),
+            );
+        }
+        let cartao_disco = self.entrada(
+            "painel-disco",
+            0,
+            1400,
+            div().flex_1().child(
+                div()
+                    .w_full()
+                    .bg(degrade(140.0, tema.azul_claro, tema.cartao))
+                    .border_1()
+                    .border_color(rgb(tema.borda))
+                    .rounded(px(16.0))
+                    .shadow_lg()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .relative()
+                    .hover(|s| {
+                        s.border_color(rgb(tema.borda_hover))
+                            .shadow_xl()
+                            .top(px(-1.0))
+                    })
+                    .children(disco_filhos),
+            ),
+        );
+
+        let mut filhos: Vec<AnyElement> = vec![
+            medidores,
+            div()
+                .flex()
+                .gap(px(11.0))
+                .child(cartao_apps)
+                .child(cartao_disco)
+                .into_any_element(),
+            div()
+                .flex()
+                .gap(px(10.0))
+                .child(self.botao(
+                    cx,
+                    "atualizar-painel".into(),
+                    "Atualizar",
+                    true,
+                    Acao::AtualizarPainel,
+                    self.ocupado,
+                ))
+                .child(self.botao(
+                    cx,
+                    "reiniciar-servidor".into(),
+                    "Reiniciar servidor",
+                    false,
+                    Acao::Energia("restart".into()),
+                    false,
+                ))
+                .child(self.botao(
+                    cx,
+                    "desligar-servidor".into(),
+                    "Desligar servidor",
+                    false,
+                    Acao::Energia("shutdown".into()),
+                    false,
+                ))
+                .into_any_element(),
+        ];
+        if let Some(acao) = self.confirmar_energia.clone() {
+            filhos.push(self.entrada(
+                "confirmar-energia",
+                0,
+                600,
+                self.cartao(vec![
+                    self.texto_forte(
+                        if acao == "restart" {
+                            "Reiniciar o servidor agora? Os apps param por alguns minutos."
+                        } else {
+                            "Desligar o servidor agora? Ele só volta ligando no aparelho."
+                        },
+                        14.0,
+                    ),
+                    div()
+                        .flex()
+                        .gap(px(10.0))
+                        .child(self.botao(
+                            cx,
+                            "confirmar-energia-sim".into(),
+                            "Confirmar",
+                            true,
+                            Acao::ConfirmarEnergia,
+                            false,
+                        ))
+                        .child(self.botao(
+                            cx,
+                            "confirmar-energia-nao".into(),
+                            "Cancelar",
+                            false,
+                            Acao::CancelarEnergia,
+                            false,
+                        ))
+                        .into_any_element(),
+                ]),
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .children(filhos)
+            .into_any_element()
+    }
+
+    fn tela_apps(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tema = self.tema();
+        let apps = self.apps.clone();
+        let mut filhos: Vec<AnyElement> = Vec::new();
+        if apps.is_empty() {
+            filhos.push(self.entrada(
+                "apps-vazio",
+                0,
+                700,
+                self.cartao(vec![self.texto_suave("Nenhum app carregado ainda.", 14.0)]),
+            ));
+        } else {
+            let mut linhas: Vec<AnyElement> = Vec::new();
+            for (i, app) in apps.iter().enumerate() {
+                let id = app["id"].as_str().unwrap_or("").to_string();
+                let titulo = app["title"].as_str().unwrap_or(&id).to_string();
+                let rodando = app["running"] == true;
+                let icone = self.icone_app(app, &titulo, 42.0);
+                let mut linha = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .rounded(px(12.0))
+                    .px(px(9.0))
+                    .py(px(9.0))
+                    .hover(|s| s.bg(rgb(tema.hover)).shadow_md())
+                    .child(icone)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(self.texto_forte(truncar(&titulo, 34), 15.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(self.ponto_estado(rodando))
+                                    .child(self.texto_suave(
+                                        if rodando { "ligado" } else { "desligado" },
+                                        12.0,
+                                    )),
+                            ),
+                    )
+                    .child(self.botao_pequeno(
+                        cx,
+                        SharedString::from(format!("app-ligar-{i}")),
+                        if rodando { "Desligar" } else { "Ligar" },
+                        true,
+                        Acao::AppStatus {
+                            id: id.clone(),
+                            acao: if rodando { "stop" } else { "start" }.into(),
+                        },
+                    ))
+                    .child(self.botao_pequeno(
+                        cx,
+                        SharedString::from(format!("app-reiniciar-{i}")),
+                        "Reiniciar",
+                        false,
+                        Acao::AppStatus {
+                            id: id.clone(),
+                            acao: "restart".into(),
+                        },
+                    ))
+                    .child(self.botao_pequeno(
+                        cx,
+                        SharedString::from(format!("app-logs-{i}")),
+                        "Logs",
+                        false,
+                        Acao::AppLogs(id),
+                    ));
+                if i + 1 < apps.len() {
+                    linha = linha.border_b_1().border_color(rgb(tema.borda));
+                }
+                linhas.push(self.entrada("app-linha", i as u64, 650 + i as u64 * 90, linha));
+            }
+            filhos.push(self.entrada("apps-cartao", 0, 800, self.cartao(linhas)));
+        }
+        if !self.logs.is_empty() {
+            filhos.push(
+                self.entrada(
+                    "apps-logs",
+                    0,
+                    700,
+                    div()
+                        .w_full()
+                        .bg(rgb(0x0a1218))
+                        .border_1()
+                        .border_color(rgb(tema.borda))
+                        .rounded(px(14.0))
+                        .shadow_lg()
+                        .p(px(13.0))
+                        .text_size(px(11.0))
+                        .text_color(rgb(0xb7e4c7))
+                        .child({
+                            let total = self.logs.chars().count();
+                            if total > 4000 {
+                                format!(
+                                    "...{}",
+                                    self.logs.chars().skip(total - 4000).collect::<String>()
+                                )
+                            } else {
+                                self.logs.clone()
+                            }
+                        }),
+                ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .children(filhos)
+            .into_any_element()
+    }
+}
+
+impl Farol {
+    fn tela_arquivos(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tema = self.tema();
+        let raizes = self.raizes.clone();
+        let mut filhos: Vec<AnyElement> = Vec::new();
+
+        if raizes.is_empty() {
+            filhos.push(self.entrada(
+                "raizes-carregando",
+                0,
+                700,
+                self.cartao(vec![
+                    self.texto_suave("Carregando discos e pastas...", 14.0),
+                ]),
+            ));
+        } else {
+            let mut fileiras: Vec<AnyElement> = Vec::new();
+            for (f, fileira) in raizes.chunks(2).enumerate() {
+                let mut cartoes: Vec<AnyElement> = Vec::new();
+                for (c, raiz) in fileira.iter().enumerate() {
+                    let indice = (f * 2 + c) as u64;
+                    let nome = raiz["name"].as_str().unwrap_or("Pasta").to_string();
+                    let caminho = raiz["path"].as_str().unwrap_or("/DATA").to_string();
+                    let disco = raiz["kind"] == "disk";
+                    let usado = raiz["used_bytes"].as_f64();
+                    let total = raiz["total_bytes"].as_f64();
+                    let selecionado = self.caminho.starts_with(&caminho);
+                    let detalhe = if disco && usado.is_some() && total.is_some() {
+                        format!("{} de {}", gb(usado), gb(total))
+                    } else {
+                        caminho.clone()
+                    };
+                    let mut conteudo: Vec<AnyElement> = vec![div()
+                        .flex()
+                        .items_center()
+                        .gap(px(11.0))
+                        .child(
+                            div()
+                                .w(px(42.0))
+                                .h(px(42.0))
+                                .rounded(px(12.0))
+                                .bg(degrade(
+                                    140.0,
+                                    if disco { tema.azul } else { tema.verde },
+                                    0x123a52,
+                                ))
+                                .shadow_md()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(19.0))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(rgb(0xffffff))
+                                .child(if disco { "▣" } else { "▤" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(self.texto_forte(truncar(&nome, 26), 15.0))
+                                .child(self.texto_suave(truncar(&detalhe, 34), 12.0)),
+                        )
+                        .into_any_element()];
+                    if disco {
+                        if let (Some(u), Some(t)) = (usado, total) {
+                            if t > 0.0 {
+                                conteudo.push(self.barra_animada(indice, (u / t) as f32, 7.0));
+                            }
+                        }
+                    }
+                    let cartao = div()
+                        .id(SharedString::from(format!("raiz-{indice}")))
+                        .flex_1()
+                        .h(px(92.0))
+                        .bg(degrade(160.0, tema.cartao2, tema.cartao))
+                        .border_1()
+                        .border_color(rgb(if selecionado { tema.azul } else { tema.borda }))
+                        .rounded(px(15.0))
+                        .shadow_lg()
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(9.0))
+                        .hover(|s| {
+                            s.bg(degrade(160.0, tema.hover, tema.cartao))
+                                .border_color(rgb(tema.borda_hover))
+                                .shadow_xl()
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.executar(Acao::Raiz(caminho.clone()), cx)
+                        }))
+                        .children(conteudo);
+                    cartoes.push(self.entrada(
+                        "raiz",
+                        indice,
+                        650 + indice * 100,
+                        div().flex_1().child(cartao),
+                    ));
+                }
+                if cartoes.len() == 1 {
+                    cartoes.push(div().flex_1().into_any_element());
+                }
+                fileiras.push(
+                    div()
+                        .flex()
+                        .gap(px(11.0))
+                        .children(cartoes)
+                        .into_any_element(),
+                );
+            }
+            filhos.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(11.0))
+                    .children(fileiras)
+                    .into_any_element(),
+            );
+        }
+
+        let mut smb: Vec<AnyElement> = vec![
+            self.texto_forte("Disco no Windows, por SMB", 16.0),
+            self.texto_suave(
+                "Um toque mapeia o disco do servidor como letra do Windows e abre no Explorer, igual ao cliente oficial. Usa o endereço da conexão atual, rede local ou Tailscale.",
+                13.0,
+            ),
+        ];
+        match self.smb_mapeado.clone() {
+            Some(letra) => {
+                smb.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(tema.verde))
+                                .child(format!("Mapeado como {letra} de {}", self.smb_share)),
+                        )
+                        .child(self.botao(
+                            cx,
+                            "smb-abrir".into(),
+                            "Abrir no Explorer",
+                            true,
+                            Acao::AbrirExplorer,
+                            false,
+                        ))
+                        .child(self.botao(
+                            cx,
+                            "smb-desmapear".into(),
+                            "Desmapear",
+                            false,
+                            Acao::Smb("desmapear".into()),
+                            false,
+                        ))
+                        .into_any_element(),
+                );
+            }
+            None => {
+                smb.push(
+                    div()
+                        .flex()
+                        .child(self.botao(
+                            cx,
+                            "smb-facil".into(),
+                            "Mapear e abrir",
+                            true,
+                            Acao::SmbFacil,
+                            false,
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
+        if !self.smb_status.is_empty() {
+            smb.push(self.texto_suave(self.smb_status.clone(), 13.0));
+        }
+        smb.push(
+            div()
+                .flex()
+                .child(self.botao_pequeno(
+                    cx,
+                    "smb-avancado".into(),
+                    if self.smb_avancado {
+                        "Esconder opções avançadas"
+                    } else {
+                        "Opções avançadas"
+                    },
+                    false,
+                    Acao::SmbAvancado,
+                ))
+                .into_any_element(),
+        );
+        if self.smb_avancado {
+            smb.push(self.campo(cx, Campo::SmbShare, "Compartilhamento", "ZimaOS-HD", false));
+            smb.push(self.campo(cx, Campo::SmbLetra, "Letra do disco", "Z", false));
+            smb.push(self.campo(cx, Campo::SmbUsuario, "Usuário do SMB", "usuário", false));
+            smb.push(self.campo(cx, Campo::SmbSenha, "Senha do SMB", "senha", true));
+            smb.push(self.interruptor(
+                cx,
+                "smb_persistente",
+                "Reconectar ao entrar no Windows",
+                self.smb_persistent,
+            ));
+            smb.push(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(self.botao(
+                        cx,
+                        "smb-mapear-opcoes".into(),
+                        "Mapear com estas opções",
+                        false,
+                        Acao::Smb("mapear".into()),
+                        false,
+                    ))
+                    .child(self.botao(
+                        cx,
+                        "smb-estado".into(),
+                        "Ver estado",
+                        false,
+                        Acao::Smb("estado".into()),
+                        false,
+                    ))
+                    .into_any_element(),
+            );
+        }
+        filhos.push(self.entrada("arquivos-smb", 0, 950, self.cartao(smb)));
+
+        let arquivos = self.arquivos.clone();
+        let mut lista: Vec<AnyElement> = vec![
+            div()
+                .flex()
+                .items_end()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(self.campo(cx, Campo::Caminho, "Pasta", "/DATA", false)),
+                )
+                .child(self.botao(
+                    cx,
+                    "pasta-abrir".into(),
+                    "Abrir",
+                    false,
+                    Acao::Raiz(self.caminho.clone()),
+                    false,
+                ))
+                .child(self.botao(
+                    cx,
+                    "pasta-voltar".into(),
+                    "Voltar",
+                    false,
+                    Acao::VoltarPasta,
+                    false,
+                ))
+                .into_any_element(),
+            self.texto_suave(
+                "Baixar salva na pasta Downloads. Também dá para arrastar arquivos para esta janela para enviar.",
+                13.0,
+            ),
+            div()
+                .flex()
+                .items_end()
+                .gap(px(10.0))
+                .child(div().flex_1().child(self.campo(
+                    cx,
+                    Campo::Upload,
+                    "Enviar arquivo do PC",
+                    "caminho do arquivo",
+                    false,
+                )))
+                .child(self.botao(
+                    cx,
+                    "escolher-arquivo".into(),
+                    "Escolher arquivo",
+                    false,
+                    Acao::EscolherArquivo,
+                    false,
+                ))
+                .child(self.botao(
+                    cx,
+                    "enviar-arquivo".into(),
+                    "Enviar",
+                    true,
+                    Acao::EnviarArquivo,
+                    self.ocupado,
+                ))
+                .into_any_element(),
+        ];
+        if arquivos.is_empty() {
+            lista.push(self.texto_suave("Esta pasta está vazia.", 14.0));
+        }
+        for (i, item) in arquivos.iter().enumerate() {
+            let nome = item["name"].as_str().unwrap_or("").to_string();
+            let pasta = item["is_dir"] == true;
+            let caminho = item["path"].as_str().unwrap_or("").to_string();
+            let mut linha = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(11.0))
+                .rounded(px(11.0))
+                .px(px(8.0))
+                .py(px(7.0))
+                .hover(|s| s.bg(rgb(tema.hover)).shadow_md())
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded(px(10.0))
+                        .bg(degrade(
+                            140.0,
+                            if pasta { tema.verde } else { tema.suave },
+                            0x123a52,
+                        ))
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(16.0))
+                        .text_color(rgb(0xffffff))
+                        .child(if pasta { "▤" } else { "▦" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(self.texto_forte(truncar(&nome, 42), 14.0))
+                        .child(self.texto_suave(
+                            if pasta {
+                                "pasta".to_string()
+                            } else {
+                                gb(texto_numero(item, "size_bytes"))
+                            },
+                            12.0,
+                        )),
+                );
+            if pasta {
+                linha = linha.child(self.botao_pequeno(
+                    cx,
+                    SharedString::from(format!("arquivo-abrir-{i}")),
+                    "Abrir",
+                    false,
+                    Acao::AbrirPasta(caminho),
+                ));
+            } else {
+                linha = linha.child(self.botao_pequeno(
+                    cx,
+                    SharedString::from(format!("arquivo-baixar-{i}")),
+                    "Baixar",
+                    false,
+                    Acao::BaixarArquivo(caminho),
+                ));
+            }
+            if i + 1 < arquivos.len() {
+                linha = linha.border_b_1().border_color(rgb(tema.borda));
+            }
+            lista.push(self.entrada("arquivo-linha", i as u64, 700 + i as u64 * 60, linha));
+        }
+        filhos.push(self.entrada("arquivos-lista", 0, 1100, self.cartao(lista)));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .children(filhos)
+            .into_any_element()
+    }
+
+    fn tela_atalhos(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tema = self.tema();
+        let apps = self.apps.clone();
+        let mut linhas: Vec<AnyElement> = Vec::new();
+        for (i, (id, nome, detalhe)) in [
+            ("jellyfin", "Jellyfin", "Filmes e séries"),
+            ("qbittorrent", "qBittorrent", "Downloads"),
+            ("domus", "Domus", "Casa inteligente"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let app = apps.iter().find(|a| a["id"].as_str() == Some(id));
+            let url = app.and_then(|a| a["web_url"].as_str()).map(str::to_string);
+            let icone = match app {
+                Some(app) => self.icone_app(app, nome, 44.0),
+                None => div()
+                    .w(px(44.0))
+                    .h(px(44.0))
+                    .rounded(px(12.0))
+                    .bg(degrade(140.0, tema.azul, 0x123a52))
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(19.0))
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_color(rgb(0xffffff))
+                    .child(nome.chars().next().unwrap_or('A').to_string())
+                    .into_any_element(),
+            };
+            let mut linha = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(13.0))
+                .rounded(px(13.0))
+                .px(px(10.0))
+                .py(px(11.0))
+                .hover(|s| s.bg(rgb(tema.hover)).shadow_md())
+                .child(icone)
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(self.texto_forte(*nome, 16.0))
+                        .child(self.texto_suave(
+                            if url.is_some() {
+                                detalhe.to_string()
+                            } else {
+                                format!("{detalhe}, endereço ainda não descoberto")
+                            },
+                            13.0,
+                        )),
+                );
+            if let Some(url) = url {
+                linha = linha.child(self.botao(
+                    cx,
+                    SharedString::from(format!("atalho-{id}")),
+                    "Abrir",
+                    true,
+                    Acao::AbrirUrl(url),
+                    false,
+                ));
+            }
+            if i < 2 {
+                linha = linha.border_b_1().border_color(rgb(tema.borda));
+            }
+            linhas.push(self.entrada("atalho-linha", i as u64, 700 + i as u64 * 130, linha));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.entrada("atalhos-cartao", 0, 850, self.cartao(linhas)))
+            .child(self.entrada(
+                "atalhos-explicacao",
+                0,
+                1050,
+                self.cartao(vec![
+                    self.texto_forte("Por que atalhos?", 16.0),
+                    self.texto_suave(
+                        "O endereço muda entre casa e Tailscale. O app sabe qual está valendo e abre cada serviço no endereço certo.",
+                        13.0,
+                    ),
+                ]),
+            ))
+            .into_any_element()
+    }
+
+    fn tela_ajustes(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut geral: Vec<AnyElement> = vec![
+            self.interruptor(cx, "escuro", "Tema escuro", self.escuro),
+            self.interruptor(
+                cx,
+                "bandeja",
+                "Fechar esconde para a bandeja",
+                self.fechar_para_bandeja,
+            ),
+            self.interruptor(
+                cx,
+                "reconectar",
+                "Reconectar automaticamente no último servidor",
+                self.reconectar,
+            ),
+            self.interruptor(
+                cx,
+                "iniciar",
+                "Iniciar com o Windows, direto na bandeja",
+                self.iniciar_com_windows,
+            ),
+            div()
+                .flex()
+                .gap(px(10.0))
+                .child(self.botao(
+                    cx,
+                    "procurar-atualizacao".into(),
+                    "Procurar atualização",
+                    false,
+                    Acao::ProcurarAtualizacao,
+                    self.ocupado,
+                ))
+                .child(self.botao(
+                    cx,
+                    "sair-conta".into(),
+                    "Sair da conta",
+                    false,
+                    Acao::SairConta,
+                    false,
+                ))
+                .into_any_element(),
+        ];
+        if !self.atualizacao_url.is_empty() {
+            geral.push(self.texto_forte(
+                format!("Versão nova disponível: {}", self.atualizacao_versao),
+                14.0,
+            ));
+            geral.push(
+                div()
+                    .flex()
+                    .child(self.botao(
+                        cx,
+                        "baixar-instalador".into(),
+                        if self.baixando_atualizacao {
+                            "Baixando instalador..."
+                        } else {
+                            "Baixar instalador"
+                        },
+                        true,
+                        Acao::BaixarInstalador,
+                        self.baixando_atualizacao,
+                    ))
+                    .into_any_element(),
+            );
+            geral.push(self.texto_suave(
+                "O instalador baixa para a pasta Downloads e abre para você confirmar. Nada é instalado em silêncio.",
+                12.0,
+            ));
+        }
+        geral.push(self.texto_suave(
+            format!(
+                "Versão {} (cliente independente para ZimaOS).",
+                farol_core::VERSION
+            ),
+            12.0,
+        ));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(self.entrada("ajustes-geral", 0, 800, self.cartao(geral)))
+            .child(self.entrada(
+                "ajustes-kofi",
+                0,
+                1000,
+                self.cartao(vec![
+                    self.texto_forte("Apoie o Farol", 16.0),
+                    self.texto_suave(
+                        "O Farol é gratuito e feito por uma pessoa só. Se ele te ajuda, considere pagar um café.",
+                        13.0,
+                    ),
+                    div()
+                        .flex()
+                        .child(self.botao(
+                            cx,
+                            "kofi".into(),
+                            "Apoiar no Ko-fi",
+                            true,
+                            Acao::Kofi,
+                            false,
+                        ))
+                        .into_any_element(),
+                ]),
+            ))
+            .into_any_element()
+    }
+
+    fn item_menu(&self, cx: &mut Context<Self>, tela: Tela, rotulo: &'static str) -> AnyElement {
+        let tema = self.tema();
+        let ativo = self.tela == tela;
+        let base = div()
+            .id(SharedString::from(format!("menu-{rotulo}")))
+            .w_full()
+            .rounded(px(11.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .text_size(px(14.0))
+            .child(rotulo);
+        let estilizado = if ativo {
+            base.bg(degrade(90.0, tema.azul_claro, tema.cartao))
+                .shadow_md()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(tema.texto))
+        } else {
+            base.text_color(rgb(tema.suave)).hover(|s| {
+                s.bg(rgb(tema.hover))
+                    .text_color(rgb(tema.texto))
+                    .shadow_md()
+            })
+        };
+        if self.conectado {
+            estilizado
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.executar(Acao::Navegar(tela), cx)))
+                .into_any_element()
+        } else {
+            estilizado.opacity(0.45).into_any_element()
+        }
+    }
+}
+
+impl Render for Farol {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tema = self.tema();
+        let (titulo, subtitulo): (String, String) = match self.tela {
+            Tela::Conectar => ("Farol".into(), "Cliente independente para ZimaOS".into()),
+            Tela::Painel => (
+                // Título com sentido: nome real do servidor
+                // quando informado, Painel quando não.
+                // Sem saudação por horário.
+                self.nome_servidor().unwrap_or_else(|| "Painel".into()),
+                if self.demo {
+                    "Dados de exemplo".into()
+                } else {
+                    "Tudo saudável por aqui".into()
+                },
+            ),
+            Tela::Apps => ("Apps".into(), "Ligar, desligar e ver logs".into()),
+            Tela::Arquivos => ("Arquivos".into(), "Pastas e discos do servidor".into()),
+            Tela::Atalhos => ("Atalhos".into(), "Abrir no navegador".into()),
+            Tela::Ajustes => ("Ajustes".into(), "Tema, conexão e apoio".into()),
+        };
+        let conteudo = match self.tela {
+            Tela::Conectar => self.tela_conectar(cx),
+            Tela::Painel => self.tela_painel(cx),
+            Tela::Apps => self.tela_apps(cx),
+            Tela::Arquivos => self.tela_arquivos(cx),
+            Tela::Atalhos => self.tela_atalhos(cx),
+            Tela::Ajustes => self.tela_ajustes(cx),
+        };
+        let conteudo_animado = self.entrada("troca-tela", 0, 420, div().w_full().child(conteudo));
+
+        let mut cabecalho = div().flex().items_center().justify_between().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(24.0))
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(rgb(tema.texto))
+                        .child(titulo),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(rgb(tema.suave))
+                        .child(subtitulo),
+                ),
+        );
+        if self.conectado {
+            cabecalho = cabecalho.child(
+                div()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(tema.verde))
+                    .bg(rgb(tema.verde_fundo))
+                    .shadow_lg()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(rgb(tema.verde))
+                            .with_animation(
+                                "selo-pulso",
+                                Animation::new(Duration::from_millis(1600))
+                                    .repeat()
+                                    .with_easing(ease_in_out),
+                                |el, delta| {
+                                    let pulso = 1.0 - (2.0 * delta - 1.0).abs();
+                                    el.opacity(0.35 + 0.65 * pulso)
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(tema.verde))
+                            .child("Online"),
+                    ),
+            );
+        }
+
+        let mut principal: Vec<AnyElement> = vec![cabecalho.into_any_element()];
+        if !self.aviso.is_empty() {
+            principal.push(
+                self.entrada(
+                    "aviso",
+                    0,
+                    550,
+                    div()
+                        .w_full()
+                        .bg(rgb(tema.verde_fundo))
+                        .border_1()
+                        .border_color(rgb(tema.verde))
+                        .rounded(px(14.0))
+                        .shadow_md()
+                        .px(px(14.0))
+                        .py(px(11.0))
+                        .text_size(px(13.0))
+                        .text_color(rgb(tema.texto))
+                        .child(self.aviso.clone()),
+                ),
+            );
+        }
+        // Altura reservada sempre: a linha de ocupado aparecendo
+        // e sumindo empurrava o conteúdo e tremia a troca de aba.
+        {
+            principal.push(
+                div()
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .when(!self.ocupado, |el| el.opacity(0.0))
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .bg(rgb(tema.azul))
+                            .with_animation(
+                                "ocupado-pulso",
+                                Animation::new(Duration::from_millis(900))
+                                    .repeat()
+                                    .with_easing(ease_in_out),
+                                |el, delta| {
+                                    let pulso = 1.0 - (2.0 * delta - 1.0).abs();
+                                    el.opacity(0.25 + 0.75 * pulso)
+                                },
+                            ),
+                    )
+                    .child(self.texto_suave("Falando com o servidor...", 12.0))
+                    .into_any_element(),
+            );
+        }
+        principal.push(
+            div()
+                .id("conteudo-rolagem")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .pr(px(4.0))
+                .child(conteudo_animado)
+                .into_any_element(),
+        );
+
+        div()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, evento, window, cx| this.tecla(evento, window, cx)))
+            .on_drop(cx.listener(|this, caminhos: &ExternalPaths, _, cx| {
+                if !this.conectado {
+                    return;
+                }
+                this.tela = Tela::Arquivos;
+                this.geracao += 1;
+                for caminho in caminhos.paths() {
+                    let caminho = caminho.clone();
+                    let dir = this.caminho.clone();
+                    let tx = this.msg_tx.clone();
+                    std::thread::spawn(move || {
+                        if caminho.is_dir() {
+                            let _ = tx.send(Mensagem::Texto(
+                                "Pasta arrastada não envia. Arraste os arquivos.".into(),
+                            ));
+                            return;
+                        }
+                        match std::fs::read(&caminho) {
+                            Ok(bytes) => {
+                                let nome = caminho
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "arquivo".into());
+                                let _ =
+                                    tx.send(Mensagem::Comando(json!({"cmd": "upload", "dir": dir,
+                                        "filename": nome,
+                                        "base64": farol_core::base64_encode(&bytes)})));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Mensagem::Texto(format!(
+                                    "Não deu para ler o arquivo arrastado: {e}"
+                                )));
+                            }
+                        }
+                    });
+                }
+                cx.notify();
+            }))
+            .flex()
+            .size_full()
+            .bg(degrade(180.0, tema.fundo2, tema.fundo))
+            .font_family("Segoe UI")
+            .child(
+                div()
+                    .w(px(176.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(16.0))
+                    .bg(degrade(180.0, tema.rail, tema.rail2))
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .mb(px(18.0))
+                            .child(
+                                div()
+                                    .p(px(2.0))
+                                    .rounded(px(13.0))
+                                    .bg(degrade(135.0, tema.amarelo, tema.azul))
+                                    .shadow_lg()
+                                    .child(
+                                        img(self.logo.clone())
+                                            .w(px(40.0))
+                                            .h(px(40.0))
+                                            .rounded(px(11.0)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(18.0))
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(rgb(tema.texto))
+                                            .child("Farol"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(tema.suave))
+                                            .child("ZimaOS"),
+                                    ),
+                            ),
+                    )
+                    .child(self.item_menu(cx, Tela::Painel, "Painel"))
+                    .child(self.item_menu(cx, Tela::Apps, "Apps"))
+                    .child(self.item_menu(cx, Tela::Arquivos, "Arquivos"))
+                    .child(self.item_menu(cx, Tela::Atalhos, "Atalhos"))
+                    .child(self.item_menu(cx, Tela::Ajustes, "Ajustes"))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("menu-tema")
+                            .w_full()
+                            .rounded(px(11.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .text_size(px(14.0))
+                            .text_color(rgb(tema.suave))
+                            .hover(|s| {
+                                s.bg(rgb(tema.hover))
+                                    .text_color(rgb(tema.texto))
+                                    .shadow_md()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.executar(Acao::Tema, cx)))
+                            .child(if self.escuro {
+                                "Tema claro"
+                            } else {
+                                "Tema escuro"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .mt(px(10.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(tema.suave))
+                            .child(if self.conectado {
+                                if self.demo {
+                                    "● Exemplo"
+                                } else {
+                                    "● Online"
+                                }
+                            } else {
+                                "○ Desconectado"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .relative()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-150.0))
+                            .right(px(-90.0))
+                            .w(px(460.0))
+                            .h(px(300.0))
+                            .rounded_full()
+                            .bg(rgb(tema.brilho))
+                            .with_animation(
+                                "brilho-topo",
+                                Animation::new(Duration::from_millis(3600))
+                                    .repeat()
+                                    .with_easing(ease_in_out),
+                                |el, delta| {
+                                    let pulso = 1.0 - (2.0 * delta - 1.0).abs();
+                                    el.opacity(0.24 + 0.30 * pulso)
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(-170.0))
+                            .left(px(-70.0))
+                            .w(px(380.0))
+                            .h(px(260.0))
+                            .rounded_full()
+                            .bg(rgb(tema.brilho2))
+                            .opacity(0.30),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .p(px(20.0))
+                            .children(principal),
+                    ),
+            )
+    }
+}
+
+// Entrada de texto pelo sistema: acento de tecla morta,
+// CapsLock, AltGr e IME chegam certos por aqui, coisa que o
+// key_char sozinho quebrava no teclado ABNT2.
+fn utf16_para_chars(texto: &str, pos_utf16: usize) -> usize {
+    let mut acumulado = 0;
+    for (i, c) in texto.chars().enumerate() {
+        if acumulado >= pos_utf16 {
+            return i;
+        }
+        acumulado += c.len_utf16();
+    }
+    texto.chars().count()
+}
+
+fn chars_para_utf16(texto: &str, pos_chars: usize) -> usize {
+    texto.chars().take(pos_chars).map(|c| c.len_utf16()).sum()
+}
+
+impl Farol {
+    fn substituir_no_campo(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        texto: &str,
+        marcar: bool,
+    ) {
+        let Some(campo) = self.campo_ativo else {
+            return;
+        };
+        let limpo: String = texto
+            .chars()
+            .filter(|c| *c != '\n' && *c != '\r' && !c.is_control())
+            .collect();
+        let (inicio, fim) = match range_utf16 {
+            Some(range) => {
+                let atual = self.valor_campo(campo).to_string();
+                (
+                    utf16_para_chars(&atual, range.start),
+                    utf16_para_chars(&atual, range.end),
+                )
+            }
+            None => self.marcado.unwrap_or((self.cursor, self.cursor)),
+        };
+        let total = self.valor_campo(campo).chars().count();
+        let inicio = inicio.min(total);
+        let fim = fim.min(total).max(inicio);
+        let byte_inicio = byte_pos(self.valor_campo(campo), inicio);
+        let byte_fim = byte_pos(self.valor_campo(campo), fim);
+        self.valor_campo_mut(campo)
+            .replace_range(byte_inicio..byte_fim, &limpo);
+        let inseridos = limpo.chars().count();
+        self.cursor = inicio + inseridos;
+        self.marcado = if marcar && inseridos > 0 {
+            Some((inicio, inicio + inseridos))
+        } else {
+            None
+        };
+    }
+}
+
+impl EntityInputHandler for Farol {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let campo = self.campo_ativo?;
+        let atual = self.valor_campo(campo).to_string();
+        let inicio = utf16_para_chars(&atual, range.start);
+        let fim = utf16_para_chars(&atual, range.end);
+        Some(atual.chars().skip(inicio).take(fim - inicio).collect())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let campo = self.campo_ativo?;
+        let pos = chars_para_utf16(self.valor_campo(campo), self.cursor);
+        Some(UTF16Selection {
+            range: pos..pos,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let campo = self.campo_ativo?;
+        let (inicio, fim) = self.marcado?;
+        let atual = self.valor_campo(campo);
+        Some(chars_para_utf16(atual, inicio)..chars_para_utf16(atual, fim))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.marcado = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.substituir_no_campo(range, text, false);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.substituir_no_campo(range, new_text, true);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+pub fn executar() {
+    if restaurar_instancia_existente() {
+        return;
+    }
+    // A configuração é lida antes de criar a janela para ela já
+    // nascer sem aparecer e minimizar direto para a bandeja,
+    // sem piscar na tela nem na barra de tarefas.
+    // Só o argumento minimiza. Ligar o início com o Windows
+    // não pode fazer a abertura manual nascer escondida, e o
+    // atalho de inicialização já passa --minimized.
+    let minimizado = std::env::args().any(|a| a == "--minimized");
+    if !minimizado {
+        PLACEMENT_PRONTO.store(true, Ordering::SeqCst);
+    }
+
+    Application::new().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(880.0), px(560.0)), cx);
+        let janela = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Farol".into()),
+                    ..Default::default()
+                }),
+                focus: !minimizado,
+                show: !minimizado,
+                is_resizable: false,
+                is_minimizable: true,
+                window_min_size: Some(size(px(880.0), px(560.0))),
+                ..Default::default()
+            },
+            |window, cx| {
+                let entidade = cx.new(|cx| Farol::novo(cx, minimizado));
+                let (sair, fechar_bandeja, hwnd) = {
+                    let farol = entidade.read(cx);
+                    (
+                        Arc::clone(&farol.sair_de_verdade),
+                        Arc::clone(&farol.fechar_bandeja_flag),
+                        Arc::clone(&farol.hwnd),
+                    )
+                };
+                // Fechar no X vai para a bandeja de verdade:
+                // cancela o fechamento, tira o botão da barra de
+                // tarefas com o estilo de ferramenta e minimiza,
+                // mantendo o loop de mensagens vivo para o menu
+                // da bandeja responder. Sair pelo menu marca a
+                // bandeira antes e fecha de verdade.
+                window.on_window_should_close(cx, move |_window, _cx| {
+                    if sair.load(Ordering::SeqCst) || !fechar_bandeja.load(Ordering::SeqCst) {
+                        return true;
+                    }
+                    let hwnd = {
+                        let atual = hwnd.load(Ordering::SeqCst);
+                        if atual == 0 {
+                            encontrar_janela()
+                        } else {
+                            atual
+                        }
+                    };
+                    if hwnd == 0 {
+                        // Sem janela localizada, melhor fechar do
+                        // que deixar o X morto para sempre.
+                        return true;
+                    }
+                    ajustar_barra_tarefas(hwnd, false);
+                    esconder_janela(hwnd);
+                    false
+                });
+                entidade.update(cx, |farol, _cx| {
+                    farol.focus.focus(window);
+                });
+                entidade
+            },
+        );
+        if let Ok(handle) = janela {
+            let _ = handle.update(cx, |farol, window, cx| {
+                farol.pulso(window, cx);
+            });
+            // Relógio da interface: respostas do núcleo, bandeja
+            // e minimizar da abertura. O pulso só pede redesenho
+            // quando algo mudou, então parado ele não treme a
+            // tela nem gasta quadro à toa.
+            cx.spawn(async move |cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if handle
+                    .update(cx, |farol, window, cx| farol.pulso(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            })
+            .detach();
+        }
+        if !minimizado {
+            cx.activate(true);
+        }
+    });
+}

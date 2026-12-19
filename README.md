@@ -16,18 +16,19 @@ primeiro e caindo para o Tailscale sozinho. O RemoteID do app oficial
   SMB e checagem de atualização. Escrito uma vez, usado pelos dois.
 - Android: interface em Kotlin, núcleo via NDK, fronteira em comandos
   JSON.
-- Windows: interface em Rust com egui, sem janela de console.
+- Windows: interface em Rust com GPUI, animações completas e sem janela de console.
 
-## O que já faz, versão 0.2.23
+## O que já faz, versão 0.2.24
 
 - Conectar, painel com CPU, memória, temperatura e rede, apps com
   ligar, desligar, reiniciar e logs, arquivos com listar, baixar e
   enviar, atalhos e ajustes, nos dois lados.
 - Procurar o servidor na rede local e reiniciar ou desligar o
   servidor com confirmação, nos dois lados.
-- Windows: discos por SMB com mapear, abrir no Explorer e desmapear,
-  bandeja, fechar para a bandeja, iniciar com o Windows, senha no
-  cofre do Windows, arrastar arquivos para enviar e instalador.
+- Windows: interface nova em GPUI com animações, discos por SMB com
+  mapear, abrir no Explorer e desmapear, bandeja, fechar para a
+  bandeja, iniciar com o Windows, senha no cofre do Windows,
+  arrastar arquivos para enviar e instalador.
 - Android: enviar pelo seletor do sistema, senha cifrada no aparelho,
   tema escuro, desbloqueio por digital opcional e backup de fotos
   manual e automático para a pasta BackupFotos no servidor.
@@ -54,7 +55,7 @@ Android com Gradle, com NDK e cargo-ndk instalados:
 
 Sem Gradle, com SDK 34, JDK 17, NDK e os jars do Kotlin:
 
-    ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.23 25
+    ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.24 26
 
 O APK das releases é assinado com a chave definitiva do projeto. O
 executável e o instalador do Windows são assinados com certificado

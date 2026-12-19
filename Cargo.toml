@@ -3,13 +3,26 @@ members = ["core", "windows", "android-jni"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.23"
+version = "0.2.24"
 edition = "2021"
 license = "MIT"
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 opt-level = "s"
 panic = "abort"
+
+# O GPUI é grande: LTO gordo com uma unidade só torna a
+# compilação do Windows lenta demais e faminta de memória.
+# O protótipo aprovado usou LTO fino e várias unidades.
+[profile.release.package.farol-windows]
+opt-level = 3
+
+# Cópia do GPUI com os shaders embutidos compilando na abertura,
+# para compilar do Linux sem o fxc.exe do Windows. O include de
+# alpha_correction.hlsl vai embutido no lugar da linha, senão a
+# abertura morre em Error creating DirectWriteTextSystem.
+[patch.crates-io]
+gpui = { path = "windows/vendor/gpui" }
