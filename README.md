@@ -52,12 +52,13 @@ Android com Gradle, com NDK e cargo-ndk instalados:
 
 Sem Gradle, com SDK 34, JDK 17, NDK e os jars do Kotlin:
 
-    ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.16 3
+    ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.16 18
 
-O APK das releases ainda é assinado com a chave de depuração e o
-instalador do Windows ainda não tem assinatura, então o Android e o
-SmartScreen podem avisar na instalação. A assinatura definitiva entra
-antes da versão 1.0.
+O APK das releases é assinado com a chave definitiva do projeto. O
+executável e o instalador do Windows são assinados com certificado
+próprio autoassinado, que identifica o arquivo e detecta adulteração,
+mas não tira o aviso do SmartScreen, porque esse aviso só some com
+certificado de autoridade reconhecida.
 
 ## Apoio
 
