@@ -1,5 +1,7 @@
 # Farol, cliente independente para ZimaOS
 
+<img src="assets/icon.png" alt="Ícone do Farol, um farol com feixe de luz amarelo sobre fundo azul noite" width="128">
+
 Cliente independente para o ZimaOS, para Android e Windows, feito para
 ser melhor que o app oficial no uso diário. Sem código nem marca do
 cliente oficial. Conversa com a API oficial do ZimaOS, por rede local
@@ -16,7 +18,7 @@ primeiro e caindo para o Tailscale sozinho. O RemoteID do app oficial
   JSON.
 - Windows: interface em Rust com egui, sem janela de console.
 
-## O que já faz, versão 0.2.22
+## O que já faz, versão 0.2.23
 
 - Conectar, painel com CPU, memória, temperatura e rede, apps com
   ligar, desligar, reiniciar e logs, arquivos com listar, baixar e
@@ -52,7 +54,7 @@ Android com Gradle, com NDK e cargo-ndk instalados:
 
 Sem Gradle, com SDK 34, JDK 17, NDK e os jars do Kotlin:
 
-    ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.22 18
+    ANDROID_HOME=... JAVA_HOME=... KOTLIN_CACHE=... ./scripts/build-apk-manual.sh 0.2.23 25
 
 O APK das releases é assinado com a chave definitiva do projeto. O
 executável e o instalador do Windows são assinados com certificado
