@@ -46,6 +46,8 @@ struct App {
     icones_pendentes: HashSet<String>,
     icone_tx: Sender<(String, Vec<u8>)>,
     icone_rx: Receiver<(String, Vec<u8>)>,
+    escolha_tx: Sender<String>,
+    escolha_rx: Receiver<String>,
     caminho: String,
     upload_path: String,
     logs: String,
@@ -74,7 +76,11 @@ struct App {
     tray_sair: Option<tray_icon::menu::MenuId>,
     #[cfg(windows)]
     tray_clicado: Arc<std::sync::atomic::AtomicBool>,
-    sair_de_verdade: bool,
+    // Ação pedida pelo menu da bandeja: 0 nenhuma, 1 abrir,
+    // 2 apps, 3 sair. Compartilhada com o handler do menu.
+    #[cfg(windows)]
+    tray_acao: Arc<std::sync::atomic::AtomicU8>,
+    sair_de_verdade: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl App {
@@ -82,6 +88,7 @@ impl App {
         let (tx, rx) = channel();
         let (aviso_tx, aviso_rx) = channel();
         let (icone_tx, icone_rx) = channel();
+        let (escolha_tx, escolha_rx) = channel();
         let mut app = App {
             session: Arc::new(Session::new()),
             tx,
@@ -105,6 +112,8 @@ impl App {
             icones_pendentes: HashSet::new(),
             icone_tx,
             icone_rx,
+            escolha_tx,
+            escolha_rx,
             caminho: "/DATA".into(),
             upload_path: String::new(),
             logs: String::new(),
@@ -133,7 +142,9 @@ impl App {
             tray_sair: None,
             #[cfg(windows)]
             tray_clicado: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            sair_de_verdade: false,
+            #[cfg(windows)]
+            tray_acao: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            sair_de_verdade: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         app.carregar_config();
         if app.reconectar
@@ -228,17 +239,50 @@ impl App {
         self.tray_abrir = Some(abrir.id().clone());
         self.tray_apps = Some(apps.id().clone());
         self.tray_sair = Some(sair.id().clone());
-        let mut rgba = Vec::with_capacity(32 * 32 * 4);
-        for _ in 0..32 * 32 {
-            rgba.extend_from_slice(&[11, 126, 164, 255]);
-        }
-        // Com a janela escondida o egui para de redesenhar e os
-        // eventos da bandeja ficavam parados na fila. Os handlers
-        // acordam o loop a cada clique, igual ao padrão do Recomp.
+        // Ícone novo do farol, o mesmo do executável e do Android.
+        let rgba = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+            .map(|img| {
+                img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+                    .to_rgba8()
+                    .into_raw()
+            })
+            .unwrap_or_else(|_| {
+                let mut reserva = Vec::with_capacity(32 * 32 * 4);
+                for _ in 0..32 * 32 {
+                    reserva.extend_from_slice(&[11, 126, 164, 255]);
+                }
+                reserva
+            });
+        // O handler substitui a fila de eventos do tray-icon:
+        // com handler registrado, o receiver nunca recebe nada.
+        // Por isso o handler age direto, na hora do clique, com
+        // comandos de viewport pelo contexto, que funcionam mesmo
+        // com a janela escondida e o update parado.
+        let id_abrir = abrir.id().clone();
+        let id_apps = apps.id().clone();
+        let id_sair = sair.id().clone();
         let ctx_menu = ctx.clone();
-        tray_icon::menu::MenuEvent::set_event_handler(Some(move |_evento| {
-            ctx_menu.request_repaint();
-        }));
+        let acao = Arc::clone(&self.tray_acao);
+        let sair_flag = Arc::clone(&self.sair_de_verdade);
+        tray_icon::menu::MenuEvent::set_event_handler(Some(
+            move |evento: tray_icon::menu::MenuEvent| {
+                use std::sync::atomic::Ordering::SeqCst;
+                if evento.id == id_abrir {
+                    acao.store(1, SeqCst);
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
+                } else if evento.id == id_apps {
+                    acao.store(2, SeqCst);
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
+                } else if evento.id == id_sair {
+                    acao.store(3, SeqCst);
+                    sair_flag.store(true, SeqCst);
+                    ctx_menu.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                ctx_menu.request_repaint();
+            },
+        ));
         let ctx_icone = ctx.clone();
         let clicado = Arc::clone(&self.tray_clicado);
         tray_icon::TrayIconEvent::set_event_handler(Some(move |evento| {
@@ -250,6 +294,8 @@ impl App {
                 } | tray_icon::TrayIconEvent::DoubleClick { .. }
             ) {
                 clicado.store(true, std::sync::atomic::Ordering::SeqCst);
+                ctx_icone.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx_icone.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             ctx_icone.request_repaint();
         }));
@@ -472,6 +518,9 @@ fn abrir_url(url: &str) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receber();
+        while let Ok(caminho) = self.escolha_rx.try_recv() {
+            self.upload_path = caminho;
+        }
         while let Ok((url, bytes)) = self.icone_rx.try_recv() {
             self.icones_pendentes.remove(&url);
             if let Ok(imagem) = image::load_from_memory(&bytes) {
@@ -496,34 +545,32 @@ impl eframe::App for App {
         }
         #[cfg(windows)]
         {
-            while let Ok(evento) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-                if Some(&evento.id) == self.tray_abrir.as_ref() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                } else if Some(&evento.id) == self.tray_apps.as_ref() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    if self.conectado {
-                        self.tela = Tela::Apps;
-                        self.comando(json!({"cmd": "apps"}));
-                    }
-                } else if Some(&evento.id) == self.tray_sair.as_ref() {
-                    self.sair_de_verdade = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            match self.tray_acao.swap(0, std::sync::atomic::Ordering::SeqCst) {
+                2 if self.conectado => {
+                    self.tela = Tela::Apps;
+                    self.comando(json!({"cmd": "apps"}));
                 }
+                _ => {}
             }
             if self
                 .tray_clicado
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
             {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             if self.fechar_para_bandeja
-                && !self.sair_de_verdade
+                && !self
+                    .sair_de_verdade
+                    .load(std::sync::atomic::Ordering::SeqCst)
                 && ctx.input(|i| i.viewport().close_requested())
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                // Minimizar, não esconder: janela invisível mata o
+                // loop de mensagens e o menu da bandeja não
+                // responde. Minimizada, o loop continua vivo e
+                // Abrir, Apps e Sair funcionam.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
         let soltos: Vec<std::path::PathBuf> = ctx.input(|i| {
@@ -550,139 +597,243 @@ impl eframe::App for App {
         }
         if self.ocupado {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
-        } else {
-            // Rede de segurança da bandeja: mesmo escondida, a
-            // janela acorda de tempos em tempos para ler o menu.
-            ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
+        // Minimizado na bandeja, o Windows espaça os quadros e o
+        // clique em Abrir, Apps e Sair demorava para agir. Um
+        // redesenho curto só enquanto minimizado mantém o loop
+        // responsivo sem tremer a tela visível.
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        // Sem redesenho periódico parado: a bandeja age direto no
+        // handler do clique. Redesenhar a cada 300 ms fazia a tela
+        // tremer e recalcular o layout sem necessidade.
         ctx.set_visuals(visuals_farol(self.escuro));
         ctx.style_mut(|estilo| {
-            estilo.spacing.item_spacing = egui::vec2(10.0, 10.0);
-            estilo.spacing.button_padding = egui::vec2(12.0, 8.0);
+            estilo.spacing.item_spacing = egui::vec2(12.0, 12.0);
+            estilo.spacing.button_padding = egui::vec2(16.0, 12.0);
             estilo
                 .text_styles
-                .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+                .insert(egui::TextStyle::Body, egui::FontId::proportional(15.0));
             estilo
                 .text_styles
-                .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+                .insert(egui::TextStyle::Button, egui::FontId::proportional(15.0));
             estilo
                 .text_styles
-                .insert(egui::TextStyle::Heading, egui::FontId::proportional(21.0));
+                .insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
         });
 
-        if self.conectado {
-            egui::SidePanel::left("menu")
-                .resizable(false)
-                .default_width(170.0)
-                .frame(
-                    egui::Frame::side_top_panel(&ctx.style())
-                        .fill(if self.escuro {
-                            egui::Color32::from_rgb(24, 38, 50)
+        egui::CentralPanel::default()
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(16)))
+            .show(ctx, |ui| {
+                // Cabeçalho igual ao Android: ícone em quadrado
+                // arredondado com gradiente, título grande,
+                // subtítulo suave e botão Tema no canto.
+                let pal = self.paleta();
+                let (titulo_tela, subtitulo_tela): (&str, String) = match self.tela {
+                    Tela::Conectar => ("Farol", "Cliente independente para ZimaOS".into()),
+                    Tela::Painel => (
+                        "Painel",
+                        if self.demo {
+                            "Dados de exemplo".into()
                         } else {
-                            egui::Color32::WHITE
-                        })
-                        .inner_margin(egui::Margin::symmetric(10, 14)),
-                )
-                .show(ctx, |ui| {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let (ret, _) =
-                            ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(ret, 9.0, egui::Color32::from_rgb(11, 126, 164));
-                        ui.painter().text(
-                            ret.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "F",
-                            egui::FontId::proportional(19.0),
-                            egui::Color32::WHITE,
+                            self.nome_servidor()
+                                .unwrap_or_else(|| "Servidor conectado".into())
+                        },
+                    ),
+                    Tela::Apps => ("Apps", "Ligar, desligar e ver logs".into()),
+                    Tela::Arquivos => ("Arquivos", "Pastas e discos do servidor".into()),
+                    Tela::Atalhos => ("Atalhos", "Abrir no navegador".into()),
+                    Tela::Ajustes => ("Ajustes", "Tema, conexão e apoio".into()),
+                };
+                ui.horizontal(|ui| {
+                    let (ret, _) =
+                        ui.allocate_exact_size(egui::vec2(52.0, 52.0), egui::Sense::hover());
+                    let pintor = ui.painter();
+                    pintor.rect_filled(ret, 15.0, egui::Color32::from_rgb(16, 27, 36));
+                    let centro = ret.center();
+                    pintor.circle_filled(
+                        egui::pos2(centro.x, ret.top() + 16.0),
+                        6.0,
+                        egui::Color32::from_rgb(255, 220, 90),
+                    );
+                    pintor.add(egui::Shape::convex_polygon(
+                        vec![
+                            egui::pos2(centro.x - 8.0, ret.bottom() - 8.0),
+                            egui::pos2(centro.x - 4.0, ret.top() + 22.0),
+                            egui::pos2(centro.x + 4.0, ret.top() + 22.0),
+                            egui::pos2(centro.x + 8.0, ret.bottom() - 8.0),
+                        ],
+                        egui::Color32::WHITE,
+                        egui::Stroke::NONE,
+                    ));
+                    pintor.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(centro.x - 6.0, ret.top() + 30.0),
+                            egui::pos2(centro.x + 6.0, ret.top() + 36.0),
+                        ),
+                        2.0,
+                        egui::Color32::from_rgb(230, 80, 70),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(titulo_tela)
+                                .size(24.0)
+                                .strong()
+                                .color(pal.texto),
                         );
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("Farol").strong().size(17.0));
-                            ui.label(
-                                egui::RichText::new(if self.demo {
-                                    "dados de exemplo"
-                                } else {
-                                    "conectado"
-                                })
-                                .size(12.0),
-                            );
-                        });
+                        ui.label(
+                            egui::RichText::new(&subtitulo_tela)
+                                .size(13.0)
+                                .color(pal.suave),
+                        );
                     });
-                    ui.add_space(14.0);
-                    for (tela, rotulo) in [
-                        (Tela::Painel, "Painel"),
-                        (Tela::Apps, "Apps"),
-                        (Tela::Arquivos, "Arquivos"),
-                        (Tela::Atalhos, "Atalhos"),
-                        (Tela::Ajustes, "Ajustes"),
-                    ] {
-                        let ativo = self.tela == tela;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_sized(
-                                [ui.available_width(), 38.0],
+                                [92.0, 46.0],
                                 egui::Button::new(
-                                    egui::RichText::new(rotulo).size(14.0).strong().color(
-                                        if ativo {
-                                            egui::Color32::from_rgb(11, 126, 164)
-                                        } else if self.escuro {
-                                            egui::Color32::from_rgb(157, 180, 194)
-                                        } else {
-                                            egui::Color32::from_rgb(93, 113, 128)
-                                        },
-                                    ),
+                                    egui::RichText::new("Tema").strong().color(pal.texto),
                                 )
-                                .fill(if ativo {
-                                    egui::Color32::from_rgb(11, 126, 164).gamma_multiply(0.13)
-                                } else {
-                                    egui::Color32::TRANSPARENT
-                                })
-                                .corner_radius(11),
+                                .fill(pal.cartao)
+                                .stroke(egui::Stroke::new(1.0_f32, pal.borda))
+                                .corner_radius(14),
                             )
                             .clicked()
                         {
-                            self.tela = tela;
-                            match tela {
-                                Tela::Painel => self.atualizar_tudo(),
-                                Tela::Apps => self.comando(json!({"cmd": "apps"})),
-                                Tela::Arquivos => {
-                                    let caminho = self.caminho.clone();
-                                    self.comando(json!({"cmd": "files", "path": caminho}))
-                                }
-                                _ => {}
-                            }
+                            self.escuro = !self.escuro;
+                            self.salvar_config();
                         }
-                    }
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        ui.label(if self.demo {
-                            "Dados de exemplo".to_string()
-                        } else {
-                            self.base.clone()
-                        });
                     });
                 });
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(18)))
-            .show(ctx, |ui| {
+                ui.add_space(14.0);
                 if !self.aviso.is_empty() {
-                    ui.colored_label(egui::Color32::from_rgb(200, 60, 60), &self.aviso);
-                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(if self.escuro {
+                            egui::Color32::from_rgb(38, 52, 40)
+                        } else {
+                            egui::Color32::from_rgb(231, 246, 238)
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if self.escuro {
+                                egui::Color32::from_rgb(58, 92, 70)
+                            } else {
+                                egui::Color32::from_rgb(178, 226, 200)
+                            },
+                        ))
+                        .corner_radius(18)
+                        .inner_margin(egui::Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(&self.aviso).size(14.0).color(pal.texto));
+                        });
+                    ui.add_space(12.0);
                 }
-                if self.ocupado {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Falando com o servidor...");
-                    });
-                }
-                match self.tela {
-                    Tela::Conectar => self.tela_conectar(ui),
-                    Tela::Painel => self.tela_painel(ui),
-                    Tela::Apps => self.tela_apps(ui),
-                    Tela::Arquivos => self.tela_arquivos(ui),
-                    Tela::Atalhos => self.tela_atalhos(ui),
-                    Tela::Ajustes => self.tela_ajustes(ui),
+                // Altura reservada sempre, para o conteúdo não
+                // pular quando o aviso de ocupado aparece no clique.
+                ui.allocate_ui(egui::vec2(ui.available_width(), 24.0), |ui| {
+                    if self.ocupado {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Falando com o servidor...");
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+                let altura_nav = if self.conectado { 86.0 } else { 0.0 };
+                let altura_conteudo = (ui.available_height() - altura_nav).max(120.0);
+                ui.allocate_ui(
+                    egui::vec2(ui.available_width(), altura_conteudo),
+                    |ui| match self.tela {
+                        Tela::Conectar => self.tela_conectar(ui),
+                        Tela::Painel => self.tela_painel(ui),
+                        Tela::Apps => self.tela_apps(ui),
+                        Tela::Arquivos => self.tela_arquivos(ui),
+                        Tela::Atalhos => self.tela_atalhos(ui),
+                        Tela::Ajustes => self.tela_ajustes(ui),
+                    },
+                );
+                if self.conectado {
+                    ui.add_space(12.0);
+                    // Barra flutuante igual à de baixo do Android:
+                    // margem, cantos bem arredondados, sombra e
+                    // item ativo em cápsula azul suave.
+                    egui::Frame::new()
+                        .fill(pal.cartao)
+                        .stroke(egui::Stroke::new(1.0_f32, pal.borda))
+                        .corner_radius(26)
+                        .inner_margin(egui::Margin::same(6))
+                        .shadow(egui::Shadow {
+                            offset: [0, 6],
+                            blur: 18,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(60),
+                        })
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            // Largura tirada da janela, não do
+                            // conteúdo: dentro do cartão a largura
+                            // disponível vinha do quadro anterior e
+                            // os itens vazavam em janela estreita.
+                            // Desconta margem do painel, margem do
+                            // cartão e os quatro respiros de 6.
+                            let largura_util =
+                                (ui.ctx().screen_rect().width() - 32.0 - 12.0).max(200.0);
+                            ui.set_min_width(largura_util);
+                            ui.set_max_width(largura_util);
+                            ui.horizontal(|ui| {
+                                let largura = ((largura_util - 24.0) / 5.0).floor();
+                                for (tela, rotulo) in [
+                                    (Tela::Painel, "Painel"),
+                                    (Tela::Apps, "Apps"),
+                                    (Tela::Arquivos, "Arquivos"),
+                                    (Tela::Atalhos, "Atalhos"),
+                                    (Tela::Ajustes, "Ajustes"),
+                                ] {
+                                    let ativo = self.tela == tela;
+                                    if ui
+                                        .add_sized(
+                                            [largura, 52.0],
+                                            egui::Button::new(
+                                                egui::RichText::new(rotulo)
+                                                    .size(14.0)
+                                                    .strong()
+                                                    .color(if ativo {
+                                                        egui::Color32::from_rgb(11, 126, 164)
+                                                    } else {
+                                                        pal.suave
+                                                    }),
+                                            )
+                                            .fill(if ativo {
+                                                if self.escuro {
+                                                    egui::Color32::from_rgb(18, 48, 62)
+                                                } else {
+                                                    egui::Color32::from_rgb(224, 240, 247)
+                                                }
+                                            } else {
+                                                egui::Color32::TRANSPARENT
+                                            })
+                                            .corner_radius(20)
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.tela = tela;
+                                        match tela {
+                                            Tela::Painel => self.atualizar_tudo(),
+                                            Tela::Apps => self.comando(json!({"cmd": "apps"})),
+                                            Tela::Arquivos => {
+                                                let caminho = self.caminho.clone();
+                                                self.comando(
+                                                    json!({"cmd": "files", "path": caminho}),
+                                                )
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            });
+                        });
                 }
             });
     }
@@ -693,43 +844,45 @@ impl App {
         paleta_de(self.escuro)
     }
 
-    fn titulo(&self, ui: &mut egui::Ui, titulo: &str, subtitulo: &str) {
-        let pal = self.paleta();
-        ui.label(
-            egui::RichText::new(titulo)
-                .size(21.0)
-                .strong()
-                .color(pal.texto),
-        );
-        if !subtitulo.is_empty() {
-            ui.label(egui::RichText::new(subtitulo).size(12.5).color(pal.suave));
-        }
-        ui.add_space(12.0);
+    fn titulo(&self, _ui: &mut egui::Ui, _titulo: &str, _subtitulo: &str) {
+        // O cabeçalho no topo já mostra título e subtítulo,
+        // igual ao Android. Nada duplicado aqui.
     }
 
     fn medidor(&self, ui: &mut egui::Ui, rotulo: &str, valor: String, fracao: Option<f32>) {
         let pal = self.paleta();
-        cartao(paleta_de(self.escuro), ui, |ui| {
-            ui.set_min_width(220.0);
-            ui.label(
-                egui::RichText::new(rotulo.to_uppercase())
-                    .size(11.0)
-                    .color(pal.suave),
-            );
-            ui.label(
-                egui::RichText::new(valor)
-                    .size(24.0)
-                    .strong()
-                    .color(pal.texto),
-            );
-            if let Some(f) = fracao {
-                let (ret, _) = ui.allocate_exact_size(egui::vec2(220.0, 7.0), egui::Sense::hover());
-                ui.painter().rect_filled(ret, 99.0, pal.trilha);
-                let mut cheio = ret;
-                cheio.set_width(ret.width() * f.clamp(0.0, 1.0));
-                ui.painter()
-                    .rect_filled(cheio, 99.0, egui::Color32::from_rgb(11, 126, 164));
-            }
+        let largura = ((ui.available_width() - 12.0) / 2.0 - 32.0).max(180.0);
+        cartao_fixo(paleta_de(self.escuro), ui, largura, |ui| {
+            ui.set_min_width(largura);
+            ui.set_max_width(largura);
+            // Mesma altura em todos os medidores, com ou sem
+            // barra, para a grade não ficar torta.
+            ui.set_min_height(84.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new(rotulo.to_uppercase())
+                        .size(11.0)
+                        .color(pal.suave),
+                );
+                ui.label(
+                    egui::RichText::new(valor)
+                        .size(24.0)
+                        .strong()
+                        .color(pal.texto),
+                );
+                if let Some(f) = fracao {
+                    let (ret, _) =
+                        ui.allocate_exact_size(egui::vec2(largura, 7.0), egui::Sense::hover());
+                    ui.painter().rect_filled(ret, 99.0, pal.trilha);
+                    let mut cheio = ret;
+                    cheio.set_width(ret.width() * f.clamp(0.0, 1.0));
+                    ui.painter()
+                        .rect_filled(cheio, 99.0, egui::Color32::from_rgb(11, 126, 164));
+                } else {
+                    // Espaço da barra reservado mesmo sem barra.
+                    ui.allocate_exact_size(egui::vec2(largura, 7.0), egui::Sense::hover());
+                }
+            });
         });
     }
 
@@ -813,6 +966,16 @@ impl App {
         }
     }
 
+    fn nome_servidor(&self) -> Option<String> {
+        self.dashboard
+            .as_ref()
+            .and_then(|d| d.get("server_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+    }
+
     fn tela_painel(&mut self, ui: &mut egui::Ui) {
         self.titulo(
             ui,
@@ -827,120 +990,128 @@ impl App {
             ui.label("Carregando...");
             return;
         };
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let cpu = texto_numero(&dash, "cpu_percent");
-                self.medidor(
-                    ui,
-                    "CPU",
-                    cpu.map(|c| format!("{c:.0}%"))
-                        .unwrap_or_else(|| "sem dados".into()),
-                    cpu.map(|c| (c / 100.0) as f32),
-                );
-                let usado = texto_numero(&dash, "mem_used_bytes");
-                let total = texto_numero(&dash, "mem_total_bytes");
-                self.medidor(
-                    ui,
-                    "Memória",
-                    format!("{} de {}", gb(usado), gb(total)),
-                    match (usado, total) {
-                        (Some(u), Some(t)) if t > 0.0 => Some((u / t) as f32),
-                        _ => None,
-                    },
-                );
-                self.medidor(
-                    ui,
-                    "Temperatura",
-                    texto_numero(&dash, "temp_celsius")
-                        .map(|t| format!("{t:.0} °C"))
-                        .unwrap_or_else(|| "sem dados".into()),
-                    None,
-                );
-                let down = texto_numero(&dash, "net_down_bps").unwrap_or(0.0) / 1_000_000.0;
-                let up = texto_numero(&dash, "net_up_bps").unwrap_or(0.0) / 1_000_000.0;
-                self.medidor(
-                    ui,
-                    "Rede agora, download / upload",
-                    format!("{down:.0} / {up:.0} Mb/s"),
-                    None,
-                );
-            });
-            if let Some(disks) = dash["disks"].as_array() {
-                if !disks.is_empty() {
-                    ui.add_space(12.0);
-                    let pal = self.paleta();
-                    cartao(paleta_de(self.escuro), ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("Discos")
-                                .strong()
-                                .size(15.0)
-                                .color(pal.texto),
-                        );
-                        for disk in disks {
-                            let usado = texto_numero(disk, "used_bytes");
-                            let total = texto_numero(disk, "total_bytes");
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(disk["name"].as_str().unwrap_or("Disco"))
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let cpu = texto_numero(&dash, "cpu_percent");
+                    self.medidor(
+                        ui,
+                        "CPU",
+                        cpu.map(|c| format!("{c:.0}%"))
+                            .unwrap_or_else(|| "sem dados".into()),
+                        cpu.map(|c| (c / 100.0) as f32),
+                    );
+                    let usado = texto_numero(&dash, "mem_used_bytes");
+                    let total = texto_numero(&dash, "mem_total_bytes");
+                    self.medidor(
+                        ui,
+                        "Memória",
+                        format!("{} de {}", gb(usado), gb(total)),
+                        match (usado, total) {
+                            (Some(u), Some(t)) if t > 0.0 => Some((u / t) as f32),
+                            _ => None,
+                        },
+                    );
+                    self.medidor(
+                        ui,
+                        "Temperatura",
+                        texto_numero(&dash, "temp_celsius")
+                            .map(|t| format!("{t:.0} °C"))
+                            .unwrap_or_else(|| "sem dados".into()),
+                        None,
+                    );
+                    let down = texto_numero(&dash, "net_down_bps").unwrap_or(0.0) / 1_000_000.0;
+                    let up = texto_numero(&dash, "net_up_bps").unwrap_or(0.0) / 1_000_000.0;
+                    self.medidor(
+                        ui,
+                        "Rede agora, download / upload",
+                        format!("{down:.0} / {up:.0} Mb/s"),
+                        None,
+                    );
+                });
+                if let Some(disks) = dash["disks"].as_array() {
+                    if !disks.is_empty() {
+                        ui.add_space(12.0);
+                        let pal = self.paleta();
+                        cartao(paleta_de(self.escuro), ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("Discos")
+                                    .strong()
+                                    .size(15.0)
+                                    .color(pal.texto),
+                            );
+                            for disk in disks {
+                                let usado = texto_numero(disk, "used_bytes");
+                                let total = texto_numero(disk, "total_bytes");
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            disk["name"].as_str().unwrap_or("Disco"),
+                                        )
                                         .strong()
                                         .color(pal.texto),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("{} de {}", gb(usado), gb(total)))
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} de {}",
+                                            gb(usado),
+                                            gb(total)
+                                        ))
                                         .color(pal.suave),
-                                );
-                            });
-                            if let (Some(u), Some(t)) = (usado, total) {
-                                if t > 0.0 {
-                                    let (ret, _) = ui.allocate_exact_size(
-                                        egui::vec2(ui.available_width(), 7.0),
-                                        egui::Sense::hover(),
                                     );
-                                    ui.painter().rect_filled(ret, 99.0, pal.trilha);
-                                    let mut cheio = ret;
-                                    cheio.set_width(ret.width() * (u / t) as f32);
-                                    ui.painter().rect_filled(
-                                        cheio,
-                                        99.0,
-                                        egui::Color32::from_rgb(10, 160, 110),
-                                    );
+                                });
+                                if let (Some(u), Some(t)) = (usado, total) {
+                                    if t > 0.0 {
+                                        let (ret, _) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(ret, 99.0, pal.trilha);
+                                        let mut cheio = ret;
+                                        cheio.set_width(ret.width() * (u / t) as f32);
+                                        ui.painter().rect_filled(
+                                            cheio,
+                                            99.0,
+                                            egui::Color32::from_rgb(10, 160, 110),
+                                        );
+                                    }
                                 }
+                                ui.add_space(6.0);
                             }
-                            ui.add_space(6.0);
+                        });
+                    }
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if botao_principal(ui, "Atualizar") {
+                        self.atualizar_tudo();
+                    }
+                    if botao_vazado(paleta_de(self.escuro), ui, "Reiniciar servidor") {
+                        self.confirmar_energia = Some("restart".into());
+                    }
+                    if botao_vazado(paleta_de(self.escuro), ui, "Desligar servidor") {
+                        self.confirmar_energia = Some("shutdown".into());
+                    }
+                });
+                if let Some(acao) = self.confirmar_energia.clone() {
+                    ui.add_space(8.0);
+                    ui.label(if acao == "restart" {
+                        "Reiniciar o servidor agora? Os apps param por alguns minutos."
+                    } else {
+                        "Desligar o servidor agora? Ele só volta ligando no aparelho."
+                    });
+                    ui.horizontal(|ui| {
+                        if botao_principal(ui, "Confirmar") {
+                            self.confirmar_energia = None;
+                            self.comando(json!({"cmd": "power", "action": acao}));
+                        }
+                        if botao_vazado(paleta_de(self.escuro), ui, "Cancelar") {
+                            self.confirmar_energia = None;
                         }
                     });
                 }
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if botao_principal(ui, "Atualizar") {
-                    self.atualizar_tudo();
-                }
-                if botao_vazado(paleta_de(self.escuro), ui, "Reiniciar servidor") {
-                    self.confirmar_energia = Some("restart".into());
-                }
-                if botao_vazado(paleta_de(self.escuro), ui, "Desligar servidor") {
-                    self.confirmar_energia = Some("shutdown".into());
-                }
             });
-            if let Some(acao) = self.confirmar_energia.clone() {
-                ui.add_space(8.0);
-                ui.label(if acao == "restart" {
-                    "Reiniciar o servidor agora? Os apps param por alguns minutos."
-                } else {
-                    "Desligar o servidor agora? Ele só volta ligando no aparelho."
-                });
-                ui.horizontal(|ui| {
-                    if botao_principal(ui, "Confirmar") {
-                        self.confirmar_energia = None;
-                        self.comando(json!({"cmd": "power", "action": acao}));
-                    }
-                    if botao_vazado(paleta_de(self.escuro), ui, "Cancelar") {
-                        self.confirmar_energia = None;
-                    }
-                });
-            }
-        });
     }
 
     fn icone_app(&mut self, ui: &mut egui::Ui, app: &Value, titulo: &str) {
@@ -998,81 +1169,90 @@ impl App {
             ui.label("Nenhum app carregado ainda.");
         }
         let mut acao: Option<Value> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let pal = self.paleta();
-            cartao(paleta_de(self.escuro), ui, |ui| {
-                for (i, app) in apps.iter().enumerate() {
-                    if i > 0 {
-                        ui.separator();
-                    }
-                    let id = app["id"].as_str().unwrap_or("").to_string();
-                    let titulo = app["title"].as_str().unwrap_or(&id).to_string();
-                    let rodando = app["running"] == true;
-                    ui.horizontal(|ui| {
-                        self.icone_app(ui, app, &titulo);
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(&titulo).strong().color(pal.texto));
-                            ui.horizontal(|ui| {
-                                let (ret, _) = ui.allocate_exact_size(
-                                    egui::vec2(8.0, 8.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().circle_filled(
-                                    ret.center(),
-                                    4.0,
-                                    if rodando {
-                                        egui::Color32::from_rgb(10, 160, 110)
-                                    } else {
-                                        egui::Color32::from_rgb(220, 38, 38)
-                                    },
-                                );
-                                ui.label(
-                                    egui::RichText::new(if rodando {
-                                        "ligado"
-                                    } else {
-                                        "desligado"
-                                    })
-                                    .size(12.0)
-                                    .color(pal.suave),
-                                );
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let pal = self.paleta();
+                cartao(paleta_de(self.escuro), ui, |ui| {
+                    for (i, app) in apps.iter().enumerate() {
+                        if i > 0 {
+                            ui.separator();
+                        }
+                        let id = app["id"].as_str().unwrap_or("").to_string();
+                        let titulo = app["title"].as_str().unwrap_or(&id).to_string();
+                        let rodando = app["running"] == true;
+                        ui.horizontal(|ui| {
+                            self.icone_app(ui, app, &titulo);
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&titulo).strong().color(pal.texto));
+                                ui.horizontal(|ui| {
+                                    let (ret, _) = ui.allocate_exact_size(
+                                        egui::vec2(8.0, 8.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        ret.center(),
+                                        4.0,
+                                        if rodando {
+                                            egui::Color32::from_rgb(10, 160, 110)
+                                        } else {
+                                            egui::Color32::from_rgb(220, 38, 38)
+                                        },
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(if rodando {
+                                            "ligado"
+                                        } else {
+                                            "desligado"
+                                        })
+                                        .size(12.0)
+                                        .color(pal.suave),
+                                    );
+                                });
                             });
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if botao_vazado(paleta_de(self.escuro), ui, "Logs") {
-                                acao = Some(json!({"cmd": "app_logs", "id": id}));
-                            }
-                            if botao_vazado(paleta_de(self.escuro), ui, "Reiniciar") {
-                                acao = Some(json!({"cmd": "app_status", "id": id,
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if botao_vazado(paleta_de(self.escuro), ui, "Logs") {
+                                        acao = Some(json!({"cmd": "app_logs", "id": id}));
+                                    }
+                                    if botao_vazado(paleta_de(self.escuro), ui, "Reiniciar") {
+                                        acao = Some(json!({"cmd": "app_status", "id": id,
                                         "action": "restart"}));
-                            }
-                            if botao_principal(ui, if rodando { "Desligar" } else { "Ligar" }) {
-                                acao = Some(json!({"cmd": "app_status", "id": id,
+                                    }
+                                    if botao_principal(
+                                        ui,
+                                        if rodando { "Desligar" } else { "Ligar" },
+                                    ) {
+                                        acao = Some(json!({"cmd": "app_status", "id": id,
                                         "action": if rodando { "stop" } else { "start" }}));
-                            }
+                                    }
+                                },
+                            );
                         });
-                    });
+                    }
+                });
+                if !self.logs.is_empty() {
+                    ui.add_space(10.0);
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(10, 18, 24))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&self.logs)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(egui::Color32::from_rgb(183, 228, 199)),
+                                    );
+                                });
+                        });
                 }
             });
-            if !self.logs.is_empty() {
-                ui.add_space(10.0);
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(10, 18, 24))
-                    .corner_radius(12)
-                    .inner_margin(egui::Margin::same(10))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(180.0)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(&self.logs)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(egui::Color32::from_rgb(183, 228, 199)),
-                                );
-                            });
-                    });
-            }
-        });
         if let Some(cmd) = acao {
             self.comando(cmd);
         }
@@ -1083,12 +1263,28 @@ impl App {
         if self.raizes.is_empty() {
             self.comando(json!({"cmd": "roots"}));
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
             let raizes = self.raizes.clone();
             let mut escolhida: Option<String> = None;
-            ui.horizontal_wrapped(|ui| {
-                for raiz in &raizes {
-                    let nome = raiz["name"].as_str().unwrap_or("Pasta").to_string();
+            // Grade fixa: mesma largura e altura para todos os
+            // cartões, alinhados à esquerda com respiro igual.
+            // Antes cada cartão tinha o tamanho do conteúdo e a
+            // fileira ficava torta.
+            let largura_util = ui.available_width();
+            let colunas = (((largura_util + 12.0) / 242.0).floor() as usize).max(1);
+            let largura_cartao = (largura_util - (colunas as f32 - 1.0) * 12.0) / colunas as f32;
+            for fileira in raizes.chunks(colunas) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for raiz in fileira {
+                    let nome_bruto = raiz["name"].as_str().unwrap_or("Pasta");
+                    let nome: String = if nome_bruto.chars().count() > 26 {
+                        format!("{}...", nome_bruto.chars().take(25).collect::<String>())
+                    } else {
+                        nome_bruto.to_string()
+                    };
                     let caminho = raiz["path"].as_str().unwrap_or("/DATA").to_string();
                     let disco = raiz["kind"] == "disk";
                     let usado = raiz["used_bytes"].as_f64();
@@ -1108,7 +1304,10 @@ impl App {
                         .corner_radius(15)
                         .inner_margin(egui::Margin::same(14))
                         .show(ui, |ui| {
-                            ui.set_min_width(190.0);
+                            ui.set_min_width(largura_cartao - 28.0);
+                            ui.set_max_width(largura_cartao - 28.0);
+                            ui.set_min_height(68.0);
+                            ui.set_max_height(68.0);
                             ui.horizontal(|ui| {
                                 let (ret, _) = ui.allocate_exact_size(
                                     egui::vec2(40.0, 40.0),
@@ -1138,7 +1337,11 @@ impl App {
                                     );
                                     ui.label(
                                         egui::RichText::new(if disco {
-                                            format!("{} de {}", gb(usado), gb(total))
+                                            if usado.is_some() && total.is_some() {
+                                                format!("{} de {}", gb(usado), gb(total))
+                                            } else {
+                                                caminho.clone()
+                                            }
                                         } else {
                                             caminho.clone()
                                         })
@@ -1169,11 +1372,13 @@ impl App {
                         })
                         .response
                         .interact(egui::Sense::click());
-                    if resp.clicked() {
-                        escolhida = Some(caminho);
+                        if resp.clicked() {
+                            escolhida = Some(caminho);
+                        }
                     }
-                }
-            });
+                });
+                ui.add_space(12.0);
+            }
             if let Some(caminho) = escolhida {
                 self.caminho = caminho.clone();
                 self.comando(json!({"cmd": "files", "path": caminho}));
@@ -1270,7 +1475,7 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.caminho)
                             .desired_width(300.0)
-                            .margin(egui::Margin::symmetric(11, 9)),
+                            .margin(egui::Margin::symmetric(13, 12)),
                     );
                     if botao_vazado(paleta_de(self.escuro), ui, "Abrir") {
                         let caminho = self.caminho.clone();
@@ -1306,8 +1511,22 @@ impl App {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.upload_path)
                             .desired_width(260.0)
-                            .margin(egui::Margin::symmetric(11, 9)),
+                            .margin(egui::Margin::symmetric(13, 12)),
                     );
+                    #[cfg(windows)]
+                    if botao_vazado(paleta_de(self.escuro), ui, "Escolher arquivo") {
+                        // Seletor nativo em outra thread, sem travar
+                        // a interface. O caminho escolhido preenche
+                        // o campo e o Enviar faz o resto.
+                        let tx = self.escolha_tx.clone();
+                        std::thread::spawn(move || {
+                            if let Some(caminho) =
+                                rfd::FileDialog::new().set_title("Escolher arquivo").pick_file()
+                            {
+                                let _ = tx.send(caminho.to_string_lossy().to_string());
+                            }
+                        });
+                    }
                     if botao_vazado(paleta_de(self.escuro), ui, "Enviar") {
                         match std::fs::read(&self.upload_path) {
                             Ok(bytes) => {
@@ -1543,11 +1762,11 @@ impl App {
 fn paleta_de(escuro: bool) -> Paleta {
     if escuro {
         Paleta {
-            cartao: egui::Color32::from_rgb(24, 38, 50),
+            cartao: egui::Color32::from_rgb(22, 34, 44),
             borda: egui::Color32::from_rgb(42, 61, 75),
             texto: egui::Color32::from_rgb(238, 246, 250),
             suave: egui::Color32::from_rgb(157, 180, 194),
-            campo: egui::Color32::from_rgb(30, 48, 62),
+            campo: egui::Color32::from_rgb(28, 43, 55),
             trilha: egui::Color32::from_rgb(30, 48, 62),
         }
     } else {
@@ -1556,19 +1775,39 @@ fn paleta_de(escuro: bool) -> Paleta {
             borda: egui::Color32::from_rgb(219, 228, 234),
             texto: egui::Color32::from_rgb(20, 33, 43),
             suave: egui::Color32::from_rgb(93, 113, 128),
-            campo: egui::Color32::WHITE,
+            campo: egui::Color32::from_rgb(244, 248, 250),
             trilha: egui::Color32::from_rgb(226, 234, 240),
         }
     }
 }
 
 fn cartao(pal: Paleta, ui: &mut egui::Ui, conteudo: impl FnOnce(&mut egui::Ui)) {
+    // Largura útil toda, sempre. Sem isso o cartão encolhia até o
+    // conteúdo e cada tela ficava com uma largura diferente.
+    let largura = (ui.available_width() - 32.0).max(200.0);
     egui::Frame::new()
         .fill(pal.cartao)
         .stroke(egui::Stroke::new(1.0_f32, pal.borda))
-        .corner_radius(15)
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, conteudo);
+        .corner_radius(18)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width(largura);
+            ui.set_max_width(largura);
+            conteudo(ui);
+        });
+}
+
+fn cartao_fixo(pal: Paleta, ui: &mut egui::Ui, largura: f32, conteudo: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(pal.cartao)
+        .stroke(egui::Stroke::new(1.0_f32, pal.borda))
+        .corner_radius(18)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width(largura);
+            ui.set_max_width(largura);
+            conteudo(ui);
+        });
 }
 
 fn botao_principal(ui: &mut egui::Ui, rotulo: &str) -> bool {
@@ -1579,8 +1818,8 @@ fn botao_principal(ui: &mut egui::Ui, rotulo: &str) -> bool {
                 .color(egui::Color32::WHITE),
         )
         .fill(egui::Color32::from_rgb(11, 126, 164))
-        .corner_radius(11)
-        .min_size(egui::vec2(0.0, 38.0)),
+        .corner_radius(15)
+        .min_size(egui::vec2(0.0, 50.0)),
     )
     .clicked()
 }
@@ -1593,8 +1832,8 @@ fn botao_vazado(pal: Paleta, ui: &mut egui::Ui, rotulo: &str) -> bool {
                 1.0_f32,
                 egui::Color32::from_rgb(207, 219, 227),
             ))
-            .corner_radius(10)
-            .min_size(egui::vec2(0.0, 34.0)),
+            .corner_radius(15)
+            .min_size(egui::vec2(0.0, 48.0)),
     )
     .clicked()
 }
@@ -1604,8 +1843,8 @@ fn campo(pal: Paleta, ui: &mut egui::Ui, rotulo: &str, valor: &mut String, senha
     ui.add(
         egui::TextEdit::singleline(valor)
             .password(senha)
-            .desired_width(340.0)
-            .margin(egui::Margin::symmetric(11, 9))
+            .desired_width((ui.available_width()).max(200.0))
+            .margin(egui::Margin::symmetric(13, 12))
             .background_color(pal.campo),
     );
     ui.add_space(4.0);
@@ -1629,13 +1868,13 @@ fn visuals_farol(escuro: bool) -> egui::Visuals {
         egui::Visuals::light()
     };
     if escuro {
-        v.panel_fill = egui::Color32::from_rgb(16, 27, 36);
+        v.panel_fill = egui::Color32::from_rgb(12, 20, 27);
         v.window_fill = egui::Color32::from_rgb(22, 34, 44);
         v.extreme_bg_color = egui::Color32::from_rgb(16, 26, 34);
         v.faint_bg_color = egui::Color32::from_rgb(28, 42, 54);
     } else {
-        v.panel_fill = egui::Color32::from_rgb(243, 246, 248);
-        v.window_fill = egui::Color32::from_rgb(243, 246, 248);
+        v.panel_fill = egui::Color32::from_rgb(238, 242, 245);
+        v.window_fill = egui::Color32::from_rgb(238, 242, 245);
         v.extreme_bg_color = egui::Color32::WHITE;
         v.faint_bg_color = egui::Color32::WHITE;
     }
@@ -1662,7 +1901,7 @@ fn visuals_farol(escuro: bool) -> egui::Visuals {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        widget.corner_radius = egui::CornerRadius::same(11);
+        widget.corner_radius = egui::CornerRadius::same(13);
     }
     v.widgets.inactive.bg_fill = if escuro {
         egui::Color32::from_rgb(28, 42, 54)
@@ -1789,7 +2028,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([880.0, 560.0])
-            .with_min_inner_size([640.0, 440.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_visible(!minimizado)
             .with_title("Farol"),
         ..Default::default()
