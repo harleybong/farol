@@ -38,4 +38,6 @@ jobs:
         run: cargo install cargo-ndk --locked
       - name: Compilar o APK
         working-directory: android
-        run: ./gradlew assembleDebug
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
