@@ -111,17 +111,27 @@ object BackupFotos {
         val falhas: Int,
         val ultimoErro: String
     ) {
-        fun resumo(): String {
+        fun resumo(contexto: Context): String {
+            val ctx = Idioma.aplicar(contexto)
             val texto = StringBuilder()
-            texto.append("Backup de fotos: $enviadas enviadas")
-            if (puladas > 0) texto.append(", $puladas já estavam no servidor")
-            if (falhas > 0) texto.append(", $falhas com falha")
-            texto.append(". Pasta no servidor: $PASTA.")
+            texto.append(ctx.getString(R.string.backup_resumo_enviadas, enviadas))
+            if (puladas > 0) {
+                texto.append(ctx.getString(R.string.backup_resumo_ja_estavam, puladas))
+            }
+            if (falhas > 0) {
+                texto.append(ctx.getString(R.string.backup_resumo_falhas, falhas))
+            }
+            texto.append(ctx.getString(R.string.backup_resumo_pasta, PASTA))
             if (falhas > 0 && ultimoErro.isNotEmpty()) {
-                texto.append(" Último erro: $ultimoErro")
+                texto.append(
+                    ctx.getString(
+                        R.string.backup_resumo_ultimo_erro,
+                        TextosNucleo.traduzir(ctx, ultimoErro)
+                    )
+                )
             }
             if (enviadas >= LIMITE_RODADA) {
-                texto.append(" Limite da rodada atingido, rode de novo para continuar.")
+                texto.append(ctx.getString(R.string.backup_resumo_limite))
             }
             return texto.toString()
         }
@@ -135,6 +145,9 @@ object BackupFotos {
         comandoSync: (JSONObject) -> JSONObject,
         aoProgresso: (String) -> Unit = {}
     ): Resultado {
+        // Textos no idioma escolhido, também no trabalho em
+        // segundo plano, que não passa pela tela principal.
+        val ctx = Idioma.aplicar(context)
         var enviadas = 0
         var puladas = 0
         var falhas = 0
@@ -147,7 +160,7 @@ object BackupFotos {
                 MediaStore.Images.Media._ID,
                 MediaStore.Images.Media.DISPLAY_NAME
             )
-            context.contentResolver.query(
+            ctx.contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 colunas, null, null,
                 MediaStore.Images.Media.DATE_ADDED + " DESC"
@@ -161,20 +174,29 @@ object BackupFotos {
                         continue
                     }
                     val nome = if (colNome >= 0) cursor.getString(colNome) else null
-                    pendentes.add(Foto(id, nome ?: "foto-$id.jpg"))
+                    pendentes.add(
+                        Foto(id, nome ?: ctx.getString(R.string.foto_nome_padrao, id))
+                    )
                 }
             }
             pendentes.forEachIndexed { indice, foto ->
-                aoProgresso("Enviando foto ${indice + 1} de ${pendentes.size}: ${foto.nome}")
+                aoProgresso(
+                    ctx.getString(
+                        R.string.enviando_foto,
+                        indice + 1,
+                        pendentes.size,
+                        foto.nome
+                    )
+                )
                 try {
                     val uri = ContentUris.withAppendedId(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI, foto.id
                     )
-                    val bytes = context.contentResolver.openInputStream(uri)?.use {
+                    val bytes = ctx.contentResolver.openInputStream(uri)?.use {
                         it.readBytes()
-                    } ?: throw IllegalStateException("Não deu para ler a foto.")
+                    } ?: throw IllegalStateException(ctx.getString(R.string.nao_deu_ler_foto))
                     if (bytes.size > LIMITE_ENVIO) {
-                        throw IllegalStateException("Foto grande demais para esta versão.")
+                        throw IllegalStateException(ctx.getString(R.string.foto_grande_demais))
                     }
                     comandoSync(
                         JSONObject().put("cmd", "upload")
@@ -187,12 +209,12 @@ object BackupFotos {
                     enviadas++
                 } catch (e: Exception) {
                     falhas++
-                    ultimoErro = e.message ?: "erro desconhecido"
+                    ultimoErro = e.message ?: ctx.getString(R.string.erro_desconhecido)
                 }
             }
         } catch (e: Exception) {
             falhas++
-            ultimoErro = e.message ?: "erro desconhecido"
+            ultimoErro = e.message ?: ctx.getString(R.string.erro_desconhecido)
         }
         return Resultado(enviadas, puladas, falhas, ultimoErro)
     }
@@ -307,10 +329,20 @@ class BackupFotosJobService : JobService() {
         val resp = try {
             JSONObject(raw ?: "{}")
         } catch (e: Exception) {
-            throw IllegalStateException("Resposta ilegível do núcleo.")
+            throw IllegalStateException(
+                Idioma.aplicar(this).getString(R.string.resposta_ilegivel_nucleo)
+            )
         }
         if (!resp.optBoolean("ok")) {
-            throw IllegalStateException(resp.optString("error", "Algo deu errado."))
+            throw IllegalStateException(
+                TextosNucleo.traduzir(
+                    this,
+                    resp.optString(
+                        "error",
+                        Idioma.aplicar(this).getString(R.string.algo_deu_errado)
+                    )
+                )
+            )
         }
         return resp.optJSONObject("data") ?: JSONObject()
     }

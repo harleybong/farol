@@ -1,6 +1,6 @@
 Unicode True
 Name "Farol"
-OutFile "..\dist\farol-0.2.24-windows-instalador.exe"
+OutFile "..\dist\farol-0.2.25-windows-instalador.exe"
 InstallDir "$LOCALAPPDATA\Farol"
 RequestExecutionLevel user
 Icon "..\assets\icon.ico"
@@ -19,7 +19,7 @@ Section "Instalar"
   nsExec::ExecToLog 'taskkill /F /IM farol-0.2.21-windows.exe'
   Sleep 500
   SetOutPath "$INSTDIR"
-  File /oname=farol.exe "..\dist\farol-0.2.24-windows.exe"
+  File /oname=farol.exe "..\dist\farol-0.2.25-windows.exe"
   CreateShortcut "$DESKTOP\Farol.lnk" "$INSTDIR\farol.exe"
   CreateDirectory "$SMPROGRAMS\Farol"
   CreateShortcut "$SMPROGRAMS\Farol\Farol.lnk" "$INSTDIR\farol.exe"

@@ -24,6 +24,11 @@ use gpui::{
 };
 use serde_json::{json, Value};
 
+use crate::i18n::{
+    formatar, texto, traduzir_erro_nucleo, traduzir_log_exemplo, traduzir_nome_exemplo, Chave,
+    Idioma, PreferenciaIdioma,
+};
+
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum Tela {
     Conectar,
@@ -90,13 +95,26 @@ enum Acao {
     BaixarInstalador,
     SairConta,
     Kofi,
+    Idioma(PreferenciaIdioma),
 }
 
 enum Mensagem {
     Texto(String),
+    // Resultado do SMB com o efeito já separado do texto,
+    // para a interface não precisar reconhecer frases em
+    // português para saber se mapeou ou desmapeou.
+    Smb(String, EfeitoSmb),
+    // Fim do download do instalador, sucesso ou falha.
+    Instalador(String),
     Comando(Value),
     Icone(String, Vec<u8>),
     EscolhaArquivo(String),
+}
+
+enum EfeitoSmb {
+    Nenhum,
+    Mapeado(String),
+    Desmapeado,
 }
 
 #[derive(Clone, Copy)]
@@ -190,13 +208,14 @@ fn texto_numero(v: &Value, chave: &str) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
-fn gb(bytes: Option<f64>) -> String {
+fn gb(bytes: Option<f64>, idioma: Idioma) -> String {
+    let separador = idioma.separador_decimal();
     match bytes {
         Some(b) if b >= 1_000_000_000_000.0 => {
-            format!("{:.2} TB", b / 1_000_000_000_000.0).replace('.', ",")
+            format!("{:.2} TB", b / 1_000_000_000_000.0).replace('.', &separador.to_string())
         }
-        Some(b) => format!("{:.1} GB", b / 1_000_000_000.0).replace('.', ","),
-        None => "sem dados".into(),
+        Some(b) => format!("{:.1} GB", b / 1_000_000_000.0).replace('.', &separador.to_string()),
+        None => texto(idioma, Chave::SemDados).into(),
     }
 }
 
@@ -250,6 +269,7 @@ struct Farol {
     fechar_para_bandeja: bool,
     reconectar: bool,
     lembrar_senha: bool,
+    idioma_preferencia: PreferenciaIdioma,
     confirmar_energia: Option<String>,
     atualizacao_versao: String,
     atualizacao_url: String,
@@ -259,6 +279,7 @@ struct Farol {
     marcado: Option<(usize, usize)>,
     fila_comandos: VecDeque<Value>,
     minimizar_pendente: u8,
+    pulsos: u32,
     // Compartilhados com a bandeja e com o fechamento da janela.
     bandeja: Option<tray_icon::TrayIcon>,
     tray_acao: Arc<AtomicU8>,
@@ -317,6 +338,7 @@ impl Farol {
             fechar_para_bandeja: true,
             reconectar: true,
             lembrar_senha: true,
+            idioma_preferencia: PreferenciaIdioma::Sistema,
             confirmar_energia: None,
             atualizacao_versao: String::new(),
             atualizacao_url: String::new(),
@@ -326,6 +348,7 @@ impl Farol {
             marcado: None,
             fila_comandos: VecDeque::new(),
             minimizar_pendente: if minimizado { 20 } else { 0 },
+            pulsos: 0,
             bandeja: None,
             tray_acao: Arc::new(AtomicU8::new(0)),
             sair_de_verdade: Arc::new(AtomicBool::new(false)),
@@ -341,7 +364,7 @@ impl Farol {
             && (!app.local_addr.is_empty() || !app.tailscale_addr.is_empty())
             && !app.username.is_empty()
         {
-            app.aviso = "Reconectando no último servidor...".into();
+            app.aviso = app.t(Chave::Reconectando).into();
             let cmd = json!({
                 "cmd": "login",
                 "local_addr": app.local_addr,
@@ -353,6 +376,22 @@ impl Farol {
         }
         app.criar_bandeja();
         app
+    }
+
+    /// Idioma que vale agora, resolvendo a preferência
+    /// guardada. Seguir o sistema lê a língua do Windows na
+    /// hora, então trocar a língua do sistema reflete sem
+    /// reabrir o Farol.
+    fn idioma(&self) -> Idioma {
+        self.idioma_preferencia.resolver()
+    }
+
+    fn t(&self, chave: Chave) -> &'static str {
+        texto(self.idioma(), chave)
+    }
+
+    fn tf(&self, chave: Chave, valores: &[&str]) -> String {
+        formatar(self.idioma(), chave, valores)
     }
 
     fn caminho_config() -> std::path::PathBuf {
@@ -380,6 +419,7 @@ impl Farol {
         self.fechar_para_bandeja = v["fechar_para_bandeja"].as_bool().unwrap_or(true);
         self.reconectar = v["reconectar"].as_bool().unwrap_or(true);
         self.lembrar_senha = v["lembrar_senha"].as_bool().unwrap_or(true);
+        self.idioma_preferencia = PreferenciaIdioma::de_config(v["idioma"].as_str());
         if self.lembrar_senha && !self.username.is_empty() {
             if let Ok(entry) = keyring::Entry::new("farol", &self.username) {
                 if let Ok(senha) = entry.get_password() {
@@ -402,6 +442,7 @@ impl Farol {
             "fechar_para_bandeja": self.fechar_para_bandeja,
             "reconectar": self.reconectar,
             "lembrar_senha": self.lembrar_senha,
+            "idioma": self.idioma_preferencia.para_config(),
         });
         let caminho = Self::caminho_config();
         if let Some(pasta) = caminho.parent() {
@@ -463,10 +504,10 @@ impl Farol {
             self.ocupado = false;
             let resp: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
             if resp["ok"] != true {
-                self.aviso = resp["error"]
-                    .as_str()
-                    .unwrap_or("Algo deu errado.")
-                    .to_string();
+                self.aviso = match resp["error"].as_str() {
+                    Some(erro) => traduzir_erro_nucleo(self.idioma(), erro),
+                    None => self.t(Chave::AlgoErrado).into(),
+                };
                 continue;
             }
             let data = &resp["data"];
@@ -510,9 +551,9 @@ impl Farol {
                     .unwrap_or_default();
                 if let Some(primeiro) = achados.first() {
                     self.local_addr = primeiro.clone();
-                    self.aviso = format!("Servidor encontrado em {primeiro}.");
+                    self.aviso = self.tf(Chave::ServidorEncontrado, &[primeiro]);
                 } else {
-                    self.aviso = "Nenhum servidor encontrado nesta faixa de rede.".into();
+                    self.aviso = self.t(Chave::NenhumServidor).into();
                 }
             } else if let Some(items) = data["items"].as_array() {
                 match data["kind"].as_str() {
@@ -527,7 +568,7 @@ impl Farol {
                     _ => self.apps = items.clone(),
                 }
             } else if let Some(encoded) = data["base64"].as_str() {
-                let nome = data["filename"].as_str().unwrap_or("arquivo");
+                let nome = data["filename"].as_str().unwrap_or(self.t(Chave::Arquivo));
                 match farol_core::base64_decode(encoded) {
                     Ok(bytes) => {
                         let mut destino = std::env::home_dir()
@@ -537,7 +578,7 @@ impl Farol {
                             let tronco = destino
                                 .file_stem()
                                 .map(|t| t.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "arquivo".into());
+                                .unwrap_or_else(|| self.t(Chave::Arquivo).into());
                             let extensao = destino
                                 .extension()
                                 .map(|e| format!(".{}", e.to_string_lossy()))
@@ -552,42 +593,45 @@ impl Farol {
                             }
                         }
                         match std::fs::write(&destino, bytes) {
-                            Ok(()) => self.aviso = format!("Baixado para {}", destino.display()),
-                            Err(e) => self.aviso = format!("Não deu para salvar: {e}"),
+                            Ok(()) => {
+                                self.aviso =
+                                    self.tf(Chave::BaixadoPara, &[&destino.display().to_string()])
+                            }
+                            Err(e) => self.aviso = self.tf(Chave::NaoSalvou, &[&e.to_string()]),
                         }
                     }
-                    Err(e) => self.aviso = e,
+                    Err(e) => self.aviso = traduzir_erro_nucleo(self.idioma(), &e),
                 }
             } else if let Some(logs) = data["logs"].as_str() {
-                self.logs = logs.to_string();
+                self.logs = if self.demo {
+                    traduzir_log_exemplo(self.idioma(), logs).unwrap_or_else(|| logs.to_string())
+                } else {
+                    logs.to_string()
+                };
             } else if data.get("power").is_some() {
-                self.aviso = "Pedido enviado ao servidor.".into();
+                self.aviso = self.t(Chave::PedidoEnviado).into();
             } else if data.get("configured").is_some() {
                 if let Some(mensagem) = data["message"].as_str() {
-                    self.aviso = mensagem.to_string();
+                    self.aviso = traduzir_erro_nucleo(self.idioma(), mensagem);
                 } else if data["newer"] == true {
                     let versao = data["latest"].as_str().unwrap_or("").to_string();
                     let url = data["windows_url"].as_str().unwrap_or("").to_string();
                     if url.is_empty() {
                         self.atualizacao_versao.clear();
                         self.atualizacao_url.clear();
-                        self.aviso = format!(
-                            "Há uma versão nova: {versao}, mas a release não traz instalador para baixar."
-                        );
+                        self.aviso = self.tf(Chave::VersaoNovaSemInstalador, &[&versao]);
                     } else {
                         self.atualizacao_versao = versao.clone();
                         self.atualizacao_url = url;
-                        self.aviso = format!(
-                            "Há uma versão nova: {versao}. Use Baixar instalador nos Ajustes."
-                        );
+                        self.aviso = self.tf(Chave::VersaoNovaUseBaixar, &[&versao]);
                     }
                 } else {
                     self.atualizacao_versao.clear();
                     self.atualizacao_url.clear();
-                    self.aviso = "Você já está na versão mais nova.".into();
+                    self.aviso = self.t(Chave::JaMaisNova).into();
                 }
             } else if data.get("filename").is_some() {
-                self.aviso = "Arquivo enviado.".into();
+                self.aviso = self.t(Chave::ArquivoEnviado).into();
                 let caminho = self.caminho.clone();
                 self.comando(json!({"cmd": "files", "path": caminho}));
             } else if data.get("action").is_some() {
@@ -608,21 +652,19 @@ impl Farol {
             mudou = true;
             match msg {
                 Mensagem::Texto(texto) => {
-                    if texto.contains("mapeado para") {
-                        self.smb_mapeado = texto.split_whitespace().nth(1).map(str::to_string);
-                    } else if texto.contains("desmapeado") {
-                        self.smb_mapeado = None;
+                    self.aviso = texto;
+                }
+                Mensagem::Smb(texto, efeito) => {
+                    match efeito {
+                        EfeitoSmb::Mapeado(letra) => self.smb_mapeado = Some(letra),
+                        EfeitoSmb::Desmapeado => self.smb_mapeado = None,
+                        EfeitoSmb::Nenhum => {}
                     }
-                    if texto.starts_with("Instalador baixado")
-                        || texto.starts_with("Não deu para baixar o instalador")
-                    {
-                        self.baixando_atualizacao = false;
-                    }
-                    if !texto.starts_with("Instalador")
-                        && !texto.starts_with("Não deu para baixar o instalador")
-                    {
-                        self.smb_status = texto.clone();
-                    }
+                    self.smb_status = texto.clone();
+                    self.aviso = texto;
+                }
+                Mensagem::Instalador(texto) => {
+                    self.baixando_atualizacao = false;
                     self.aviso = texto;
                 }
                 Mensagem::Icone(url, bytes) => {
@@ -860,7 +902,7 @@ impl Farol {
                         let _ = entry.set_password(&self.password);
                     }
                 }
-                self.aviso = "Conectando...".into();
+                self.aviso = self.t(Chave::Conectando).into();
                 self.comando(cmd);
             }
             Acao::ProcurarRede => {
@@ -869,7 +911,7 @@ impl Farol {
                 } else {
                     self.local_addr.clone()
                 };
-                self.aviso = "Procurando o servidor na rede local...".into();
+                self.aviso = self.t(Chave::ProcurandoRede).into();
                 self.comando(json!({"cmd": "discover", "hint": hint}));
             }
             Acao::Exemplo => self.comando(json!({"cmd": "demo"})),
@@ -915,11 +957,9 @@ impl Farol {
             }
             Acao::EscolherArquivo => {
                 let tx = self.msg_tx.clone();
+                let titulo = self.t(Chave::EscolherArquivo);
                 std::thread::spawn(move || {
-                    if let Some(caminho) = rfd::FileDialog::new()
-                        .set_title("Escolher arquivo")
-                        .pick_file()
-                    {
+                    if let Some(caminho) = rfd::FileDialog::new().set_title(titulo).pick_file() {
                         let _ = tx.send(Mensagem::EscolhaArquivo(
                             caminho.to_string_lossy().to_string(),
                         ));
@@ -930,20 +970,24 @@ impl Farol {
                 let caminho = std::path::PathBuf::from(self.upload_path.clone());
                 let dir = self.caminho.clone();
                 let tx = self.msg_tx.clone();
-                self.aviso = "Lendo o arquivo para enviar...".into();
+                let idioma = self.idioma();
+                self.aviso = self.t(Chave::LendoArquivoEnviar).into();
                 std::thread::spawn(move || match std::fs::read(&caminho) {
                     Ok(bytes) => {
                         let nome = caminho
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "arquivo".into());
+                            .unwrap_or_else(|| texto(idioma, Chave::Arquivo).into());
                         let _ = tx.send(Mensagem::Comando(json!({"cmd": "upload", "dir": dir,
                             "filename": nome,
                             "base64": farol_core::base64_encode(&bytes)})));
                     }
                     Err(e) => {
-                        let _ =
-                            tx.send(Mensagem::Texto(format!("Não deu para ler o arquivo: {e}")));
+                        let _ = tx.send(Mensagem::Texto(formatar(
+                            idioma,
+                            Chave::NaoLeuArquivo,
+                            &[&e.to_string()],
+                        )));
                     }
                 });
             }
@@ -976,7 +1020,7 @@ impl Farol {
                         self.iniciar_com_windows = !self.iniciar_com_windows;
                         if !definir_autostart(self.iniciar_com_windows) {
                             self.iniciar_com_windows = !self.iniciar_com_windows;
-                            self.aviso = "Não deu para mudar o início com o Windows.".into();
+                            self.aviso = self.t(Chave::NaoMudouInicio).into();
                         }
                     }
                     "lembrar" => {
@@ -993,14 +1037,32 @@ impl Farol {
                 self.salvar_config();
             }
             Acao::ProcurarAtualizacao => {
-                self.aviso = "Procurando atualização...".into();
+                self.aviso = self.t(Chave::ProcurandoAtualizacao).into();
                 self.comando(json!({"cmd": "check_update", "repo": ""}));
             }
             Acao::BaixarInstalador => {
                 if !self.baixando_atualizacao && !self.atualizacao_url.is_empty() {
                     self.baixando_atualizacao = true;
-                    self.aviso = "Baixando o instalador...".into();
-                    baixar_e_abrir_instalador(self.atualizacao_url.clone(), self.msg_tx.clone());
+                    self.aviso = self.t(Chave::BaixandoInstalador).into();
+                    baixar_e_abrir_instalador(
+                        self.atualizacao_url.clone(),
+                        self.msg_tx.clone(),
+                        self.idioma(),
+                    );
+                }
+            }
+            Acao::Idioma(preferencia) => {
+                if preferencia != self.idioma_preferencia {
+                    self.idioma_preferencia = preferencia;
+                    self.salvar_config();
+                    // Avisos antigos ficariam no idioma anterior
+                    // misturados com a tela nova. O estado do SMB
+                    // e da atualização continua nos cartões.
+                    self.aviso.clear();
+                    self.smb_status.clear();
+                    // O menu da bandeja nasce com os rótulos do
+                    // idioma, então ele é recriado na troca.
+                    self.criar_bandeja();
                 }
             }
             Acao::SairConta => self.comando(json!({"cmd": "logout"})),
@@ -1019,11 +1081,11 @@ impl Farol {
             &self.smb_share,
         );
         let Some(unc) = unc else {
-            self.aviso = "Informe o nome do compartilhamento.".into();
+            self.aviso = self.t(Chave::InformeCompartilhamento).into();
             return;
         };
         let Some(letra) = farol_core::valid_drive_letter(&self.smb_letter) else {
-            self.aviso = "Escolha uma letra de disco de D a Z.".into();
+            self.aviso = self.t(Chave::EscolhaLetra).into();
             return;
         };
         let usuario = if self.smb_user.is_empty() {
@@ -1035,9 +1097,11 @@ impl Farol {
         let persistente = self.smb_persistent;
         let acao = acao.to_string();
         let tx = self.msg_tx.clone();
+        let idioma = self.idioma();
         std::thread::spawn(move || {
-            let resultado = executar_smb(&acao, &letra, &unc, &usuario, &senha, persistente);
-            let _ = tx.send(Mensagem::Texto(resultado));
+            let (resultado, efeito) =
+                executar_smb(&acao, &letra, &unc, &usuario, &senha, persistente, idioma);
+            let _ = tx.send(Mensagem::Smb(resultado, efeito));
         });
     }
 
@@ -1063,9 +1127,9 @@ impl Farol {
             self.smb_password = self.password.clone();
         }
         self.salvar_config();
-        self.smb_status = format!(
-            "Mapeando {} como {letra}: e abrindo no Explorer...",
-            self.smb_share
+        self.smb_status = self.tf(
+            Chave::Mapeando,
+            &[&self.smb_share.clone(), &letra.to_string()],
         );
         self.tarefa_smb("mapear_e_abrir");
     }
@@ -1073,9 +1137,9 @@ impl Farol {
     fn criar_bandeja(&mut self) {
         use tray_icon::menu::{Menu, MenuItem};
         let menu = Menu::new();
-        let abrir = MenuItem::new("Abrir", true, None);
-        let apps = MenuItem::new("Apps", true, None);
-        let sair = MenuItem::new("Sair", true, None);
+        let abrir = MenuItem::new(self.t(Chave::Abrir), true, None);
+        let apps = MenuItem::new(self.t(Chave::Apps), true, None);
+        let sair = MenuItem::new(self.t(Chave::Sair), true, None);
         let _ = menu.append(&abrir);
         let _ = menu.append(&apps);
         let _ = menu.append(&sair);
@@ -1150,7 +1214,7 @@ impl Farol {
             // verdade e avisar.
             self.fechar_para_bandeja = false;
             self.fechar_bandeja_flag.store(false, Ordering::SeqCst);
-            self.aviso = "Não deu para criar o ícone na bandeja. Fechar vai fechar o Farol.".into();
+            self.aviso = self.t(Chave::BandejaFalha).into();
         }
     }
 
@@ -1187,6 +1251,16 @@ impl Farol {
             }
         }
         let hwnd_atual = self.hwnd.load(Ordering::SeqCst);
+        self.pulsos = self.pulsos.saturating_add(1);
+        if hwnd_atual != 0 {
+            // Cliente exatamente no tamanho do layout, sem
+            // corte na direita nem faixa transparente, e
+            // nenhuma janela auxiliar visível no começo.
+            corrigir_tamanho_cliente(hwnd_atual);
+            if self.pulsos <= 100 {
+                esconder_auxiliares(hwnd_atual);
+            }
+        }
         if hwnd_atual != 0
             && self.fechar_para_bandeja
             && self.bandeja.is_some()
@@ -1236,7 +1310,7 @@ fn abrir_url(url: &str) {
 
 // Baixa o instalador da release para Downloads e abre ele para
 // a pessoa confirmar. Nada é instalado em silêncio.
-fn baixar_e_abrir_instalador(url: String, tx: Sender<Mensagem>) {
+fn baixar_e_abrir_instalador(url: String, tx: Sender<Mensagem>, idioma: Idioma) {
     std::thread::spawn(move || {
         let resultado = (|| -> Result<std::path::PathBuf, String> {
             let nome = url
@@ -1249,36 +1323,38 @@ fn baixar_e_abrir_instalador(url: String, tx: Sender<Mensagem>) {
                 .map(|h| h.join("Downloads"))
                 .unwrap_or_else(|| std::path::PathBuf::from("."));
             std::fs::create_dir_all(&pasta)
-                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+                .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
             let destino = pasta.join(nome);
             let resposta = ureq::get(&url)
                 .set("User-Agent", "farol")
                 .call()
-                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+                .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
             let mut leitor = resposta.into_reader();
             let mut arquivo = std::fs::File::create(&destino)
-                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+                .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
             let baixados = std::io::copy(&mut leitor, &mut arquivo)
-                .map_err(|e| format!("Não deu para baixar o instalador: {e}"))?;
+                .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
             if baixados == 0 {
-                return Err("Não deu para baixar o instalador: arquivo vazio.".into());
+                return Err(texto(idioma, Chave::InstaladorVazio).into());
             }
             Ok(destino)
         })();
         let mensagem = match resultado {
             Ok(destino) => match std::process::Command::new(&destino).spawn() {
-                Ok(_) => format!(
-                    "Instalador baixado para {} e aberto. Confirme a instalação na janela dele.",
-                    destino.display()
+                Ok(_) => formatar(
+                    idioma,
+                    Chave::InstaladorBaixadoAberto,
+                    &[&destino.display().to_string()],
                 ),
-                Err(e) => format!(
-                    "Instalador baixado para {}, mas não abriu sozinho: {e}. Abra ele pela pasta Downloads.",
-                    destino.display()
+                Err(e) => formatar(
+                    idioma,
+                    Chave::InstaladorBaixadoNaoAbriu,
+                    &[&destino.display().to_string(), &e.to_string()],
                 ),
             },
             Err(e) => e,
         };
-        let _ = tx.send(Mensagem::Texto(mensagem));
+        let _ = tx.send(Mensagem::Instalador(mensagem));
     });
 }
 
@@ -1289,7 +1365,8 @@ fn executar_smb(
     usuario: &str,
     senha: &str,
     persistente: bool,
-) -> String {
+    idioma: Idioma,
+) -> (String, EfeitoSmb) {
     let mut cmd = std::process::Command::new("net");
     match acao {
         "mapear" | "mapear_e_abrir" => {
@@ -1315,36 +1392,65 @@ fn executar_smb(
     }
     match cmd.output() {
         Ok(saida) => {
-            let texto = String::from_utf8_lossy(&saida.stdout).trim().to_string();
+            let saida_texto = String::from_utf8_lossy(&saida.stdout).trim().to_string();
             let erro = String::from_utf8_lossy(&saida.stderr).trim().to_string();
             if saida.status.success() {
                 match acao {
                     "mapear_e_abrir" => {
                         abrir_url(&format!("{letra}\\"));
-                        format!("Disco {letra} mapeado para {unc} e aberto no Explorer.")
+                        (
+                            formatar(idioma, Chave::SmbMapeadoAberto, &[letra, unc]),
+                            EfeitoSmb::Mapeado(letra.to_string()),
+                        )
                     }
-                    "mapear" => format!("Disco {letra} mapeado para {unc}."),
-                    "desmapear" => format!("Disco {letra} desmapeado."),
+                    "mapear" => (
+                        formatar(idioma, Chave::SmbMapeado, &[letra, unc]),
+                        EfeitoSmb::Mapeado(letra.to_string()),
+                    ),
+                    "desmapear" => (
+                        formatar(idioma, Chave::SmbDesmapeado, &[letra]),
+                        EfeitoSmb::Desmapeado,
+                    ),
                     _ => {
-                        if texto.is_empty() {
-                            format!("Disco {letra} sem mapeamento.")
+                        if saida_texto.is_empty() {
+                            (
+                                formatar(idioma, Chave::SmbSemMapeamento, &[letra]),
+                                EfeitoSmb::Nenhum,
+                            )
                         } else {
-                            texto
+                            // A saída do net use já vem na língua
+                            // do Windows da pessoa.
+                            (saida_texto, EfeitoSmb::Nenhum)
                         }
                     }
                 }
-            } else if erro.contains("85") || texto.contains("85") {
-                format!("A letra {letra} já está em uso. Escolha outra letra.")
-            } else if erro.contains("1219") || texto.contains("1219") {
-                "O Windows já tem outra credencial para este servidor. Desmapeie o disco antigo ou use o mesmo usuário.".into()
-            } else if erro.contains("1326") || texto.contains("1326") {
-                "Usuário ou senha do SMB não conferem.".into()
+            } else if erro.contains("85") || saida_texto.contains("85") {
+                (
+                    formatar(idioma, Chave::SmbLetraUso, &[letra]),
+                    EfeitoSmb::Nenhum,
+                )
+            } else if erro.contains("1219") || saida_texto.contains("1219") {
+                (
+                    texto(idioma, Chave::SmbCredencial).into(),
+                    EfeitoSmb::Nenhum,
+                )
+            } else if erro.contains("1326") || saida_texto.contains("1326") {
+                (
+                    texto(idioma, Chave::SmbUsuarioSenha).into(),
+                    EfeitoSmb::Nenhum,
+                )
             } else {
-                let detalhe = if erro.is_empty() { texto } else { erro };
-                format!("Não deu para concluir o SMB: {detalhe}")
+                let detalhe = if erro.is_empty() { saida_texto } else { erro };
+                (
+                    formatar(idioma, Chave::SmbFalha, &[&detalhe]),
+                    EfeitoSmb::Nenhum,
+                )
             }
         }
-        Err(e) => format!("Não deu para chamar o Windows para o SMB: {e}"),
+        Err(e) => (
+            formatar(idioma, Chave::SmbChamarFalha, &[&e.to_string()]),
+            EfeitoSmb::Nenhum,
+        ),
     }
 }
 
@@ -1451,9 +1557,59 @@ fn mostrar_janela(hwnd: isize, comando: i32) {
 // bandeja age direto na API do Windows e o relógio da
 // interface roda fora do quadro da janela, então esconder não
 // prende a volta como prendia no egui.
+fn politica_moldura_dwm(hwnd: isize, renderizar: bool) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            atributo: u32,
+            valor: *const std::ffi::c_void,
+            tamanho: u32,
+        ) -> i32;
+    }
+    // DWMWA_NCRENDERING_POLICY: 1 desliga a renderização da
+    // moldura e da sombra pelo DWM, 0 volta ao estilo da
+    // janela. Escondida sem isso, a sombra da moldura pode
+    // ficar sobre a área de trabalho mesmo com SW_HIDE.
+    let politica: i32 = if renderizar { 0 } else { 1 };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            2,
+            &politica as *const i32 as *const std::ffi::c_void,
+            4,
+        );
+    }
+}
+
 fn esconder_janela(hwnd: isize) {
     const SW_HIDE: i32 = 0;
+    politica_moldura_dwm(hwnd, false);
     mostrar_janela(hwnd, SW_HIDE);
+    // SWP_HIDEWINDOW confirma o sumiço para o DWM redesenhar
+    // a área de trabalho sem a sombra antiga.
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: isize,
+            depois: isize,
+            x: i32,
+            y: i32,
+            largura: i32,
+            altura: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0x0080 | 0x0010 | 0x0002 | 0x0001 | 0x0004,
+        );
+    }
 }
 
 fn janela_escondida(hwnd: isize) -> bool {
@@ -1483,6 +1639,7 @@ fn restaurar_janela(hwnd: isize) {
         return;
     }
     ajustar_barra_tarefas(hwnd, true);
+    politica_moldura_dwm(hwnd, true);
     const SW_RESTORE: i32 = 9;
     const SW_SHOW: i32 = 5;
     extern "system" {
@@ -1510,8 +1667,14 @@ fn restaurar_janela(hwnd: isize) {
         if !PLACEMENT_PRONTO.swap(true, Ordering::SeqCst) {
             let dpi = GetDpiForWindow(hwnd);
             let escala = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-            let largura = (880.0 * escala) as i32;
-            let altura = (560.0 * escala) as i32;
+            // 880 por 560 é a área cliente que o GPUI desenha.
+            // A janela inteira é isso mais barra de título e
+            // bordas, medidas na janela real. Usar 880 por 560
+            // como tamanho da janela encolhia o cliente e
+            // cortava o conteúdo na direita e embaixo.
+            let (moldura_l, moldura_a) = moldura_da_janela(hwnd);
+            let largura = (880.0 * escala).round() as i32 + moldura_l;
+            let altura = (560.0 * escala).round() as i32 + moldura_a;
             let tela_l = GetSystemMetrics(0);
             let tela_a = GetSystemMetrics(1);
             SetWindowPos(
@@ -1535,6 +1698,127 @@ fn restaurar_janela(hwnd: isize) {
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
+    }
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Retangulo {
+    esquerda: i32,
+    topo: i32,
+    direita: i32,
+    baixo: i32,
+}
+
+fn retangulos(hwnd: isize) -> Option<(Retangulo, Retangulo)> {
+    extern "system" {
+        fn GetWindowRect(hwnd: isize, ret: *mut Retangulo) -> i32;
+        fn GetClientRect(hwnd: isize, ret: *mut Retangulo) -> i32;
+    }
+    let mut janela = Retangulo::default();
+    let mut cliente = Retangulo::default();
+    let ok =
+        unsafe { GetWindowRect(hwnd, &mut janela) != 0 && GetClientRect(hwnd, &mut cliente) != 0 };
+    ok.then_some((janela, cliente))
+}
+
+/// Quanto a janela inteira passa da área cliente, barra de
+/// título e bordas somadas, medido na janela real.
+fn moldura_da_janela(hwnd: isize) -> (i32, i32) {
+    match retangulos(hwnd) {
+        Some((janela, cliente)) => (
+            ((janela.direita - janela.esquerda) - (cliente.direita - cliente.esquerda)).max(0),
+            ((janela.baixo - janela.topo) - (cliente.baixo - cliente.topo)).max(0),
+        ),
+        None => (0, 0),
+    }
+}
+
+/// Garante a área cliente em 880 por 560 lógicos na escala da
+/// tela. O GPUI monta o layout nesse tamanho: cliente menor
+/// corta cartões na direita, cliente maior deixa faixa
+/// transparente dentro da janela. A janela não redimensiona
+/// pela mão da pessoa, então corrigir aqui é idempotente e
+/// cobre nascimento escondido, restauração da bandeja e troca
+/// de monitor com outra escala.
+fn corrigir_tamanho_cliente(hwnd: isize) {
+    if hwnd == 0 || janela_escondida(hwnd) || janela_minimizada(hwnd) {
+        return;
+    }
+    extern "system" {
+        fn GetDpiForWindow(hwnd: isize) -> u32;
+        fn SetWindowPos(
+            hwnd: isize,
+            depois: isize,
+            x: i32,
+            y: i32,
+            largura: i32,
+            altura: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    let Some((janela, cliente)) = retangulos(hwnd) else {
+        return;
+    };
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let escala = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    let alvo_l = (880.0 * escala).round() as i32;
+    let alvo_a = (560.0 * escala).round() as i32;
+    let atual_l = cliente.direita - cliente.esquerda;
+    let atual_a = cliente.baixo - cliente.topo;
+    let dif_l = alvo_l - atual_l;
+    let dif_a = alvo_a - atual_a;
+    if dif_l.abs() <= 1 && dif_a.abs() <= 1 {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            0,
+            janela.esquerda - dif_l / 2,
+            janela.topo - dif_a / 2,
+            (janela.direita - janela.esquerda) + dif_l,
+            (janela.baixo - janela.topo) + dif_a,
+            // Sem ativar, sem mudar a ordem das janelas.
+            0x0004 | 0x0010,
+        );
+    }
+}
+
+/// Esconde janela visível do próprio processo que não seja a
+/// principal. Auxiliar do GPUI ou da bandeja visível vira
+/// moldura transparente sobre a área de trabalho, como no
+/// GearFree. Só roda nos primeiros segundos, para nunca
+/// esconder o menu da bandeja aberto depois.
+fn esconder_auxiliares(principal: isize) {
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, parametro: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetCurrentProcessId() -> u32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+    extern "system" fn conferir(hwnd: isize, principal: isize) -> i32 {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() || hwnd == principal {
+                return 1;
+            }
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            if let Some((janela, _)) = retangulos(hwnd) {
+                if janela.direita - janela.esquerda <= 0 || janela.baixo - janela.topo <= 0 {
+                    return 1;
+                }
+            }
+            ajustar_barra_tarefas(hwnd, false);
+            esconder_janela(hwnd);
+        }
+        1
+    }
+    unsafe {
+        EnumWindows(conferir, principal);
     }
 }
 
@@ -2113,6 +2397,7 @@ impl Farol {
         fracao: Option<f32>,
     ) -> AnyElement {
         let tema = self.tema();
+        let sem_dados = self.t(Chave::SemDados);
         let id = ElementId::NamedInteger("medidor".into(), self.tela.indice() * 1_000 + indice);
         div()
             .flex_1()
@@ -2124,7 +2409,7 @@ impl Farol {
                 move |el, delta| {
                     let numero = match valor {
                         Some(v) => format!("{:.0}{}", v * delta, sufixo),
-                        None => "sem dados".to_string(),
+                        None => sem_dados.to_string(),
                     };
                     el.opacity(0.25 + 0.75 * delta).child(
                         div()
@@ -2189,34 +2474,50 @@ impl Farol {
     fn tela_conectar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tema = self.tema();
         let cartao = self.cartao(vec![
-            self.texto_forte("Conectar ao servidor", 19.0),
-            self.texto_suave(
-                "Em casa pela rede local, fora de casa pelo Tailscale. O app tenta o endereço local primeiro e cai para o Tailscale sozinho.",
-                13.0,
+            self.texto_forte(self.t(Chave::ConectarTitulo), 19.0),
+            self.texto_suave(self.t(Chave::ConectarDescricao), 13.0),
+            self.campo(
+                cx,
+                Campo::Local,
+                self.t(Chave::EnderecoLocal),
+                "192.168.1.10",
+                false,
             ),
-            self.campo(cx, Campo::Local, "Endereço na rede local", "192.168.1.10", false),
             self.campo(
                 cx,
                 Campo::Tailscale,
-                "Endereço no Tailscale",
-                "servidor.exemplo.ts.net",
+                self.t(Chave::EnderecoTailscale),
+                self.t(Chave::DicaTailscale),
                 false,
             ),
-            self.campo(cx, Campo::Usuario, "Usuário", "usuário", false),
-            self.campo(cx, Campo::Senha, "Senha", "senha", true),
+            self.campo(
+                cx,
+                Campo::Usuario,
+                self.t(Chave::Usuario),
+                self.t(Chave::DicaUsuario),
+                false,
+            ),
+            self.campo(
+                cx,
+                Campo::Senha,
+                self.t(Chave::Senha),
+                self.t(Chave::DicaSenha),
+                true,
+            ),
             self.interruptor(
                 cx,
                 "lembrar",
-                "Guardar a senha no cofre do Windows",
+                self.t(Chave::GuardarSenha),
                 self.lembrar_senha,
             ),
             div()
                 .flex()
+                .flex_wrap()
                 .gap(px(10.0))
                 .child(self.botao(
                     cx,
                     "entrar".into(),
-                    "Entrar",
+                    self.t(Chave::Entrar),
                     true,
                     Acao::Entrar,
                     self.ocupado,
@@ -2224,7 +2525,7 @@ impl Farol {
                 .child(self.botao(
                     cx,
                     "procurar-rede".into(),
-                    "Procurar na rede local",
+                    self.t(Chave::ProcurarRede),
                     false,
                     Acao::ProcurarRede,
                     self.ocupado,
@@ -2232,7 +2533,7 @@ impl Farol {
                 .child(self.botao(
                     cx,
                     "exemplo".into(),
-                    "Ver com dados de exemplo",
+                    self.t(Chave::VerExemplo),
                     false,
                     Acao::Exemplo,
                     self.ocupado,
@@ -2259,7 +2560,7 @@ impl Farol {
                 "painel-carregando",
                 0,
                 700,
-                self.cartao(vec![self.texto_suave("Carregando o painel...", 14.0)]),
+                self.cartao(vec![self.texto_suave(self.t(Chave::CarregandoPainel), 14.0)]),
             );
         };
         let cpu = texto_numero(&dash, "cpu_percent").map(|v| v as f32);
@@ -2277,38 +2578,41 @@ impl Farol {
             .gap(px(11.0))
             .child(self.medidor(
                 0,
-                "CPU",
+                self.t(Chave::Cpu),
                 cpu,
                 "%",
-                "uso agora".into(),
+                self.t(Chave::UsoAgora).into(),
                 cpu.map(|v| v / 100.0),
             ))
             .child(self.medidor(
                 1,
-                "MEMÓRIA",
+                self.t(Chave::Memoria),
                 mem_pct,
                 "%",
-                format!("{} de {}", gb(mem_usado), gb(mem_total)),
+                self.tf(
+                    Chave::De,
+                    &[&gb(mem_usado, self.idioma()), &gb(mem_total, self.idioma())],
+                ),
                 mem_pct.map(|v| v / 100.0),
             ))
             .child(self.medidor(
                 2,
-                "TEMPERATURA",
+                self.t(Chave::Temperatura),
                 temp,
                 "°C",
                 if temp.is_some() {
-                    "normal".into()
+                    self.t(Chave::Normal).into()
                 } else {
-                    "sem sensor".into()
+                    self.t(Chave::SemSensor).into()
                 },
                 temp.map(|v| v / 100.0),
             ))
             .child(self.medidor(
                 3,
-                "REDE Mb/s",
+                self.t(Chave::Rede),
                 Some(down as f32),
                 "",
-                format!("sobe {up:.0} Mb/s"),
+                self.tf(Chave::Sobe, &[&format!("{up:.0}")]),
                 Some((down / 100.0).min(1.0) as f32),
             ))
             .into_any_element();
@@ -2320,9 +2624,9 @@ impl Farol {
             .take(5)
             .cloned()
             .collect();
-        let mut linhas: Vec<AnyElement> = vec![self.texto_forte("Apps rodando", 15.0)];
+        let mut linhas: Vec<AnyElement> = vec![self.texto_forte(self.t(Chave::AppsRodando), 15.0)];
         if rodando.is_empty() {
-            linhas.push(self.texto_suave("Nenhum app rodando agora.", 13.0));
+            linhas.push(self.texto_suave(self.t(Chave::NenhumAppRodando), 13.0));
         }
         for (i, app) in rodando.iter().enumerate() {
             let titulo = app["title"].as_str().unwrap_or("App").to_string();
@@ -2353,7 +2657,7 @@ impl Farol {
                 linha = linha.child(self.botao_pequeno(
                     cx,
                     SharedString::from(format!("painel-abrir-{i}")),
-                    "Abrir",
+                    self.t(Chave::Abrir),
                     false,
                     Acao::AbrirUrl(url),
                 ));
@@ -2372,16 +2676,16 @@ impl Farol {
 
         let disks = dash["disks"].as_array().cloned().unwrap_or_default();
         let mut disco_filhos: Vec<AnyElement> = vec![
-            self.texto_forte("Armazenamento", 15.0),
+            self.texto_forte(self.t(Chave::Armazenamento), 15.0),
             self.texto_suave(
                 if disks.is_empty() {
-                    "Sem dados de disco.".to_string()
+                    self.t(Chave::SemDadosDisco).to_string()
                 } else {
                     disks
                         .first()
                         .and_then(|d| d["health"].as_str())
-                        .map(|h| format!("Saúde: {h}"))
-                        .unwrap_or_else(|| "Armazenamento do servidor".into())
+                        .map(|h| self.tf(Chave::Saude, &[h]))
+                        .unwrap_or_else(|| self.t(Chave::ArmazenamentoServidor).into())
                 },
                 12.0,
             ),
@@ -2399,11 +2703,23 @@ impl Farol {
                     .flex_col()
                     .gap(px(6.0))
                     .child(self.texto_forte(
-                        format!(
-                            "{}: {} de {}",
-                            disk["name"].as_str().unwrap_or("Disco"),
-                            gb(usado),
-                            gb(total)
+                        self.tf(
+                            Chave::DiscoUso,
+                            &[
+                                &{
+                                    let nome =
+                                        disk["name"].as_str().unwrap_or(self.t(Chave::Disco));
+                                    if self.demo {
+                                        traduzir_nome_exemplo(self.idioma(), nome)
+                                            .unwrap_or(nome)
+                                            .to_string()
+                                    } else {
+                                        nome.to_string()
+                                    }
+                                },
+                                &gb(usado, self.idioma()),
+                                &gb(total, self.idioma()),
+                            ],
                         ),
                         13.0,
                     ))
@@ -2445,11 +2761,12 @@ impl Farol {
                 .into_any_element(),
             div()
                 .flex()
+                .flex_wrap()
                 .gap(px(10.0))
                 .child(self.botao(
                     cx,
                     "atualizar-painel".into(),
-                    "Atualizar",
+                    self.t(Chave::Atualizar),
                     true,
                     Acao::AtualizarPainel,
                     self.ocupado,
@@ -2457,7 +2774,7 @@ impl Farol {
                 .child(self.botao(
                     cx,
                     "reiniciar-servidor".into(),
-                    "Reiniciar servidor",
+                    self.t(Chave::ReiniciarServidor),
                     false,
                     Acao::Energia("restart".into()),
                     false,
@@ -2465,7 +2782,7 @@ impl Farol {
                 .child(self.botao(
                     cx,
                     "desligar-servidor".into(),
-                    "Desligar servidor",
+                    self.t(Chave::DesligarServidor),
                     false,
                     Acao::Energia("shutdown".into()),
                     false,
@@ -2480,19 +2797,20 @@ impl Farol {
                 self.cartao(vec![
                     self.texto_forte(
                         if acao == "restart" {
-                            "Reiniciar o servidor agora? Os apps param por alguns minutos."
+                            self.t(Chave::ConfirmarReiniciar)
                         } else {
-                            "Desligar o servidor agora? Ele só volta ligando no aparelho."
+                            self.t(Chave::ConfirmarDesligar)
                         },
                         14.0,
                     ),
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap(px(10.0))
                         .child(self.botao(
                             cx,
                             "confirmar-energia-sim".into(),
-                            "Confirmar",
+                            self.t(Chave::Confirmar),
                             true,
                             Acao::ConfirmarEnergia,
                             false,
@@ -2500,7 +2818,7 @@ impl Farol {
                         .child(self.botao(
                             cx,
                             "confirmar-energia-nao".into(),
-                            "Cancelar",
+                            self.t(Chave::Cancelar),
                             false,
                             Acao::CancelarEnergia,
                             false,
@@ -2528,7 +2846,9 @@ impl Farol {
                 "apps-vazio",
                 0,
                 700,
-                self.cartao(vec![self.texto_suave("Nenhum app carregado ainda.", 14.0)]),
+                self.cartao(vec![
+                    self.texto_suave(self.t(Chave::NenhumAppCarregado), 14.0),
+                ]),
             ));
         } else {
             let mut linhas: Vec<AnyElement> = Vec::new();
@@ -2550,6 +2870,7 @@ impl Farol {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
@@ -2561,7 +2882,11 @@ impl Farol {
                                     .gap(px(7.0))
                                     .child(self.ponto_estado(rodando))
                                     .child(self.texto_suave(
-                                        if rodando { "ligado" } else { "desligado" },
+                                        if rodando {
+                                            self.t(Chave::Ligado)
+                                        } else {
+                                            self.t(Chave::Desligado)
+                                        },
                                         12.0,
                                     )),
                             ),
@@ -2569,7 +2894,11 @@ impl Farol {
                     .child(self.botao_pequeno(
                         cx,
                         SharedString::from(format!("app-ligar-{i}")),
-                        if rodando { "Desligar" } else { "Ligar" },
+                        if rodando {
+                            self.t(Chave::Desligar)
+                        } else {
+                            self.t(Chave::Ligar)
+                        },
                         true,
                         Acao::AppStatus {
                             id: id.clone(),
@@ -2579,7 +2908,7 @@ impl Farol {
                     .child(self.botao_pequeno(
                         cx,
                         SharedString::from(format!("app-reiniciar-{i}")),
-                        "Reiniciar",
+                        self.t(Chave::Reiniciar),
                         false,
                         Acao::AppStatus {
                             id: id.clone(),
@@ -2589,7 +2918,7 @@ impl Farol {
                     .child(self.botao_pequeno(
                         cx,
                         SharedString::from(format!("app-logs-{i}")),
-                        "Logs",
+                        self.t(Chave::Logs),
                         false,
                         Acao::AppLogs(id),
                     ));
@@ -2656,7 +2985,7 @@ impl Farol {
                 0,
                 700,
                 self.cartao(vec![
-                    self.texto_suave("Carregando discos e pastas...", 14.0),
+                    self.texto_suave(self.t(Chave::CarregandoDiscos), 14.0),
                 ]),
             ));
         } else {
@@ -2665,14 +2994,24 @@ impl Farol {
                 let mut cartoes: Vec<AnyElement> = Vec::new();
                 for (c, raiz) in fileira.iter().enumerate() {
                     let indice = (f * 2 + c) as u64;
-                    let nome = raiz["name"].as_str().unwrap_or("Pasta").to_string();
+                    let nome_bruto = raiz["name"].as_str().unwrap_or(self.t(Chave::Pasta));
+                    let nome = if self.demo {
+                        traduzir_nome_exemplo(self.idioma(), nome_bruto)
+                            .unwrap_or(nome_bruto)
+                            .to_string()
+                    } else {
+                        nome_bruto.to_string()
+                    };
                     let caminho = raiz["path"].as_str().unwrap_or("/DATA").to_string();
                     let disco = raiz["kind"] == "disk";
                     let usado = raiz["used_bytes"].as_f64();
                     let total = raiz["total_bytes"].as_f64();
                     let selecionado = self.caminho.starts_with(&caminho);
                     let detalhe = if disco && usado.is_some() && total.is_some() {
-                        format!("{} de {}", gb(usado), gb(total))
+                        self.tf(
+                            Chave::De,
+                            &[&gb(usado, self.idioma()), &gb(total, self.idioma())],
+                        )
                     } else {
                         caminho.clone()
                     };
@@ -2774,30 +3113,31 @@ impl Farol {
         }
 
         let mut smb: Vec<AnyElement> = vec![
-            self.texto_forte("Disco no Windows, por SMB", 16.0),
-            self.texto_suave(
-                "Um toque mapeia o disco como letra do Windows e abre no Explorer, pela conexão atual, rede local ou Tailscale.",
-                13.0,
-            ),
+            self.texto_forte(self.t(Chave::DiscoWindowsSmb), 16.0),
+            self.texto_suave(self.t(Chave::SmbDescricao), 13.0),
         ];
         match self.smb_mapeado.clone() {
             Some(letra) => {
                 smb.push(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(10.0))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(tema.verde))
-                                .child(format!("Mapeado como {letra} de {}", self.smb_share)),
+                                .child(
+                                    self.tf(Chave::MapeadoComo, &[&letra, &self.smb_share.clone()]),
+                                ),
                         )
                         .child(self.botao(
                             cx,
                             "smb-abrir".into(),
-                            "Abrir no Explorer",
+                            self.t(Chave::AbrirExplorer),
                             true,
                             Acao::AbrirExplorer,
                             false,
@@ -2805,7 +3145,7 @@ impl Farol {
                         .child(self.botao(
                             cx,
                             "smb-desmapear".into(),
-                            "Desmapear",
+                            self.t(Chave::Desmapear),
                             false,
                             Acao::Smb("desmapear".into()),
                             false,
@@ -2820,7 +3160,7 @@ impl Farol {
                         .child(self.botao(
                             cx,
                             "smb-facil".into(),
-                            "Mapear e abrir",
+                            self.t(Chave::MapearAbrir),
                             true,
                             Acao::SmbFacil,
                             false,
@@ -2839,9 +3179,9 @@ impl Farol {
                     cx,
                     "smb-avancado".into(),
                     if self.smb_avancado {
-                        "Esconder opções avançadas"
+                        self.t(Chave::EsconderOpcoes)
                     } else {
-                        "Opções avançadas"
+                        self.t(Chave::OpcoesAvancadas)
                     },
                     false,
                     Acao::SmbAvancado,
@@ -2849,24 +3189,43 @@ impl Farol {
                 .into_any_element(),
         );
         if self.smb_avancado {
-            smb.push(self.campo(cx, Campo::SmbShare, "Compartilhamento", "ZimaOS-HD", false));
-            smb.push(self.campo(cx, Campo::SmbLetra, "Letra do disco", "Z", false));
-            smb.push(self.campo(cx, Campo::SmbUsuario, "Usuário do SMB", "usuário", false));
-            smb.push(self.campo(cx, Campo::SmbSenha, "Senha do SMB", "senha", true));
+            smb.push(self.campo(
+                cx,
+                Campo::SmbShare,
+                self.t(Chave::Compartilhamento),
+                "ZimaOS-HD",
+                false,
+            ));
+            smb.push(self.campo(cx, Campo::SmbLetra, self.t(Chave::LetraDisco), "Z", false));
+            smb.push(self.campo(
+                cx,
+                Campo::SmbUsuario,
+                self.t(Chave::UsuarioSmb),
+                self.t(Chave::DicaUsuario),
+                false,
+            ));
+            smb.push(self.campo(
+                cx,
+                Campo::SmbSenha,
+                self.t(Chave::SenhaSmb),
+                self.t(Chave::DicaSenha),
+                true,
+            ));
             smb.push(self.interruptor(
                 cx,
                 "smb_persistente",
-                "Reconectar ao entrar no Windows",
+                self.t(Chave::ReconectarWindows),
                 self.smb_persistent,
             ));
             smb.push(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(10.0))
                     .child(self.botao(
                         cx,
                         "smb-mapear-opcoes".into(),
-                        "Mapear com estas opções",
+                        self.t(Chave::MapearOpcoes),
                         false,
                         Acao::Smb("mapear".into()),
                         false,
@@ -2874,7 +3233,7 @@ impl Farol {
                     .child(self.botao(
                         cx,
                         "smb-estado".into(),
-                        "Ver estado",
+                        self.t(Chave::VerEstado),
                         false,
                         Acao::Smb("estado".into()),
                         false,
@@ -2890,16 +3249,17 @@ impl Farol {
                 .flex()
                 .items_end()
                 .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.campo(cx, Campo::Caminho, "Pasta", "/DATA", false)),
-                )
+                .child(div().flex_1().min_w_0().child(self.campo(
+                    cx,
+                    Campo::Caminho,
+                    self.t(Chave::Pasta),
+                    "/DATA",
+                    false,
+                )))
                 .child(self.botao(
                     cx,
                     "pasta-abrir".into(),
-                    "Abrir",
+                    self.t(Chave::Abrir),
                     false,
                     Acao::Raiz(self.caminho.clone()),
                     false,
@@ -2907,16 +3267,13 @@ impl Farol {
                 .child(self.botao(
                     cx,
                     "pasta-voltar".into(),
-                    "Voltar",
+                    self.t(Chave::Voltar),
                     false,
                     Acao::VoltarPasta,
                     false,
                 ))
                 .into_any_element(),
-            self.texto_suave(
-                "Baixar salva na pasta Downloads. Também dá para arrastar arquivos para esta janela para enviar.",
-                13.0,
-            ),
+            self.texto_suave(self.t(Chave::BaixarDescricao), 13.0),
             div()
                 .flex()
                 .items_end()
@@ -2924,14 +3281,14 @@ impl Farol {
                 .child(div().flex_1().min_w_0().child(self.campo(
                     cx,
                     Campo::Upload,
-                    "Enviar arquivo do PC",
-                    "caminho do arquivo",
+                    self.t(Chave::EnviarArquivoPc),
+                    self.t(Chave::DicaCaminhoArquivo),
                     false,
                 )))
                 .child(self.botao(
                     cx,
                     "escolher-arquivo".into(),
-                    "Escolher arquivo",
+                    self.t(Chave::EscolherArquivo),
                     false,
                     Acao::EscolherArquivo,
                     false,
@@ -2939,7 +3296,7 @@ impl Farol {
                 .child(self.botao(
                     cx,
                     "enviar-arquivo".into(),
-                    "Enviar",
+                    self.t(Chave::Enviar),
                     true,
                     Acao::EnviarArquivo,
                     self.ocupado,
@@ -2947,10 +3304,17 @@ impl Farol {
                 .into_any_element(),
         ];
         if arquivos.is_empty() {
-            lista.push(self.texto_suave("Esta pasta está vazia.", 14.0));
+            lista.push(self.texto_suave(self.t(Chave::PastaVazia), 14.0));
         }
         for (i, item) in arquivos.iter().enumerate() {
-            let nome = item["name"].as_str().unwrap_or("").to_string();
+            let nome_bruto = item["name"].as_str().unwrap_or("");
+            let nome = if self.demo {
+                traduzir_nome_exemplo(self.idioma(), nome_bruto)
+                    .unwrap_or(nome_bruto)
+                    .to_string()
+            } else {
+                nome_bruto.to_string()
+            };
             let pasta = item["is_dir"] == true;
             let caminho = item["path"].as_str().unwrap_or("").to_string();
             let mut linha = div()
@@ -2990,9 +3354,9 @@ impl Farol {
                         .child(self.texto_forte(truncar(&nome, 42), 14.0))
                         .child(self.texto_suave(
                             if pasta {
-                                "pasta".to_string()
+                                self.t(Chave::PastaTipo).to_string()
                             } else {
-                                gb(texto_numero(item, "size_bytes"))
+                                gb(texto_numero(item, "size_bytes"), self.idioma())
                             },
                             12.0,
                         )),
@@ -3001,7 +3365,7 @@ impl Farol {
                 linha = linha.child(self.botao_pequeno(
                     cx,
                     SharedString::from(format!("arquivo-abrir-{i}")),
-                    "Abrir",
+                    self.t(Chave::Abrir),
                     false,
                     Acao::AbrirPasta(caminho),
                 ));
@@ -3009,7 +3373,7 @@ impl Farol {
                 linha = linha.child(self.botao_pequeno(
                     cx,
                     SharedString::from(format!("arquivo-baixar-{i}")),
-                    "Baixar",
+                    self.t(Chave::Baixar),
                     false,
                     Acao::BaixarArquivo(caminho),
                 ));
@@ -3036,9 +3400,9 @@ impl Farol {
         let apps = self.apps.clone();
         let mut linhas: Vec<AnyElement> = Vec::new();
         for (i, (id, nome, detalhe)) in [
-            ("jellyfin", "Jellyfin", "Filmes e séries"),
-            ("qbittorrent", "qBittorrent", "Downloads"),
-            ("domus", "Domus", "Casa inteligente"),
+            ("jellyfin", "Jellyfin", Chave::FilmesSeries),
+            ("qbittorrent", "qBittorrent", Chave::Downloads),
+            ("domus", "Domus", Chave::CasaInteligente),
         ]
         .iter()
         .enumerate()
@@ -3075,15 +3439,16 @@ impl Farol {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
                         .child(self.texto_forte(*nome, 16.0))
                         .child(self.texto_suave(
                             if url.is_some() {
-                                detalhe.to_string()
+                                self.t(*detalhe).to_string()
                             } else {
-                                format!("{detalhe}, endereço ainda não descoberto")
+                                self.tf(Chave::EnderecoNaoDescoberto, &[self.t(*detalhe)])
                             },
                             13.0,
                         )),
@@ -3092,7 +3457,7 @@ impl Farol {
                 linha = linha.child(self.botao(
                     cx,
                     SharedString::from(format!("atalho-{id}")),
-                    "Abrir",
+                    self.t(Chave::Abrir),
                     true,
                     Acao::AbrirUrl(url),
                     false,
@@ -3115,44 +3480,77 @@ impl Farol {
                 0,
                 1050,
                 self.cartao(vec![
-                    self.texto_forte("Por que atalhos?", 16.0),
-                    self.texto_suave(
-                        "O endereço muda entre casa e Tailscale. O app sabe qual está valendo e abre cada serviço no endereço certo.",
-                        13.0,
-                    ),
+                    self.texto_forte(self.t(Chave::PorqueAtalhos), 16.0),
+                    self.texto_suave(self.t(Chave::AtalhosDescricao), 13.0),
                 ]),
             ))
             .into_any_element()
     }
 
     fn tela_ajustes(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let tema = self.tema();
+        let opcoes_idioma = [
+            (PreferenciaIdioma::Sistema, Chave::IdiomaSistema),
+            (PreferenciaIdioma::Pt, Chave::IdiomaPortugues),
+            (PreferenciaIdioma::En, Chave::IdiomaEnglish),
+            (PreferenciaIdioma::Es, Chave::IdiomaEspanol),
+        ];
+        let mut botoes_idioma: Vec<AnyElement> = Vec::new();
+        for (indice, (preferencia, chave)) in opcoes_idioma.into_iter().enumerate() {
+            botoes_idioma.push(self.botao_pequeno(
+                cx,
+                SharedString::from(format!("idioma-{indice}")),
+                self.t(chave),
+                preferencia == self.idioma_preferencia,
+                Acao::Idioma(preferencia),
+            ));
+        }
+        let seletor_idioma = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .rounded(px(12.0))
+            .px(px(10.0))
+            .py(px(9.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(tema.texto))
+                    .child(self.t(Chave::IdiomaRotulo)),
+            )
+            .child(div().flex().gap(px(7.0)).children(botoes_idioma))
+            .into_any_element();
         let mut geral: Vec<AnyElement> = vec![
-            self.interruptor(cx, "escuro", "Tema escuro", self.escuro),
+            seletor_idioma,
+            self.interruptor(cx, "escuro", self.t(Chave::TemaEscuro), self.escuro),
             self.interruptor(
                 cx,
                 "bandeja",
-                "Fechar esconde para a bandeja",
+                self.t(Chave::FecharBandeja),
                 self.fechar_para_bandeja,
             ),
             self.interruptor(
                 cx,
                 "reconectar",
-                "Reconectar automaticamente no último servidor",
+                self.t(Chave::ReconectarAutomatico),
                 self.reconectar,
             ),
             self.interruptor(
                 cx,
                 "iniciar",
-                "Iniciar com o Windows, direto na bandeja",
+                self.t(Chave::IniciarWindows),
                 self.iniciar_com_windows,
             ),
             div()
                 .flex()
+                .flex_wrap()
                 .gap(px(10.0))
                 .child(self.botao(
                     cx,
                     "procurar-atualizacao".into(),
-                    "Procurar atualização",
+                    self.t(Chave::ProcurarAtualizacao),
                     false,
                     Acao::ProcurarAtualizacao,
                     self.ocupado,
@@ -3160,7 +3558,7 @@ impl Farol {
                 .child(self.botao(
                     cx,
                     "sair-conta".into(),
-                    "Sair da conta",
+                    self.t(Chave::SairConta),
                     false,
                     Acao::SairConta,
                     false,
@@ -3169,7 +3567,10 @@ impl Farol {
         ];
         if !self.atualizacao_url.is_empty() {
             geral.push(self.texto_forte(
-                format!("Versão nova disponível: {}", self.atualizacao_versao),
+                self.tf(
+                    Chave::VersaoNovaDisponivel,
+                    &[&self.atualizacao_versao.clone()],
+                ),
                 14.0,
             ));
             geral.push(
@@ -3179,9 +3580,9 @@ impl Farol {
                         cx,
                         "baixar-instalador".into(),
                         if self.baixando_atualizacao {
-                            "Baixando instalador..."
+                            self.t(Chave::BaixandoInstaladorBotao)
                         } else {
-                            "Baixar instalador"
+                            self.t(Chave::BaixarInstalador)
                         },
                         true,
                         Acao::BaixarInstalador,
@@ -3189,18 +3590,9 @@ impl Farol {
                     ))
                     .into_any_element(),
             );
-            geral.push(self.texto_suave(
-                "O instalador baixa para a pasta Downloads e abre para você confirmar. Nada é instalado em silêncio.",
-                12.0,
-            ));
+            geral.push(self.texto_suave(self.t(Chave::InstaladorDescricao), 12.0));
         }
-        geral.push(self.texto_suave(
-            format!(
-                "Versão {} (cliente independente para ZimaOS).",
-                farol_core::VERSION
-            ),
-            12.0,
-        ));
+        geral.push(self.texto_suave(self.tf(Chave::VersaoInfo, &[farol_core::VERSION]), 12.0));
         div()
             .w_full()
             .min_w_0()
@@ -3213,17 +3605,14 @@ impl Farol {
                 0,
                 1000,
                 self.cartao(vec![
-                    self.texto_forte("Apoie o Farol", 16.0),
-                    self.texto_suave(
-                        "O Farol é gratuito e feito por uma pessoa só. Se ele te ajuda, considere pagar um café.",
-                        13.0,
-                    ),
+                    self.texto_forte(self.t(Chave::Apoie), 16.0),
+                    self.texto_suave(self.t(Chave::ApoieDescricao), 13.0),
                     div()
                         .flex()
                         .child(self.botao(
                             cx,
                             "kofi".into(),
-                            "Apoiar no Ko-fi",
+                            self.t(Chave::ApoiarKofi),
                             true,
                             Acao::Kofi,
                             false,
@@ -3238,7 +3627,7 @@ impl Farol {
         let tema = self.tema();
         let ativo = self.tela == tela;
         let base = div()
-            .id(SharedString::from(format!("menu-{rotulo}")))
+            .id(SharedString::from(format!("menu-{}", tela.indice())))
             .w_full()
             .rounded(px(11.0))
             .px(px(12.0))
@@ -3272,22 +3661,35 @@ impl Render for Farol {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tema = self.tema();
         let (titulo, subtitulo): (String, String) = match self.tela {
-            Tela::Conectar => ("Farol".into(), "Cliente independente para ZimaOS".into()),
+            Tela::Conectar => ("Farol".into(), self.t(Chave::ClienteIndependente).into()),
             Tela::Painel => (
                 // Título com sentido: nome real do servidor
                 // quando informado, Painel quando não.
                 // Sem saudação por horário.
-                self.nome_servidor().unwrap_or_else(|| "Painel".into()),
+                self.nome_servidor()
+                    .unwrap_or_else(|| self.t(Chave::Painel).into()),
                 if self.demo {
-                    "Dados de exemplo".into()
+                    self.t(Chave::DadosExemplo).into()
                 } else {
-                    "Tudo saudável por aqui".into()
+                    self.t(Chave::TudoSaudavel).into()
                 },
             ),
-            Tela::Apps => ("Apps".into(), "Ligar, desligar e ver logs".into()),
-            Tela::Arquivos => ("Arquivos".into(), "Pastas e discos do servidor".into()),
-            Tela::Atalhos => ("Atalhos".into(), "Abrir no navegador".into()),
-            Tela::Ajustes => ("Ajustes".into(), "Tema, conexão e apoio".into()),
+            Tela::Apps => (
+                self.t(Chave::Apps).into(),
+                self.t(Chave::AppsSubtitulo).into(),
+            ),
+            Tela::Arquivos => (
+                self.t(Chave::Arquivos).into(),
+                self.t(Chave::ArquivosSubtitulo).into(),
+            ),
+            Tela::Atalhos => (
+                self.t(Chave::Atalhos).into(),
+                self.t(Chave::AtalhosSubtitulo).into(),
+            ),
+            Tela::Ajustes => (
+                self.t(Chave::Ajustes).into(),
+                self.t(Chave::AjustesSubtitulo).into(),
+            ),
         };
         let conteudo = match self.tela {
             Tela::Conectar => self.tela_conectar(cx),
@@ -3358,7 +3760,7 @@ impl Render for Farol {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(tema.verde))
-                            .child("Online"),
+                            .child(self.t(Chave::Online)),
                     ),
             );
         }
@@ -3414,7 +3816,7 @@ impl Render for Farol {
                                 },
                             ),
                     )
-                    .child(self.texto_suave("Falando com o servidor...", 12.0))
+                    .child(self.texto_suave(self.t(Chave::FalandoServidor), 12.0))
                     .into_any_element(),
             );
         }
@@ -3428,7 +3830,7 @@ impl Render for Farol {
                 .overflow_x_hidden()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
-                .pr(px(4.0))
+                .pr(px(10.0))
                 .child(conteudo_animado)
                 .into_any_element(),
         );
@@ -3442,15 +3844,15 @@ impl Render for Farol {
                 }
                 this.tela = Tela::Arquivos;
                 this.geracao += 1;
+                let idioma = this.idioma();
                 for caminho in caminhos.paths() {
                     let caminho = caminho.clone();
                     let dir = this.caminho.clone();
                     let tx = this.msg_tx.clone();
                     std::thread::spawn(move || {
                         if caminho.is_dir() {
-                            let _ = tx.send(Mensagem::Texto(
-                                "Pasta arrastada não envia. Arraste os arquivos.".into(),
-                            ));
+                            let _ = tx
+                                .send(Mensagem::Texto(texto(idioma, Chave::PastaArrastada).into()));
                             return;
                         }
                         match std::fs::read(&caminho) {
@@ -3458,15 +3860,17 @@ impl Render for Farol {
                                 let nome = caminho
                                     .file_name()
                                     .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "arquivo".into());
+                                    .unwrap_or_else(|| texto(idioma, Chave::Arquivo).into());
                                 let _ =
                                     tx.send(Mensagem::Comando(json!({"cmd": "upload", "dir": dir,
                                         "filename": nome,
                                         "base64": farol_core::base64_encode(&bytes)})));
                             }
                             Err(e) => {
-                                let _ = tx.send(Mensagem::Texto(format!(
-                                    "Não deu para ler o arquivo arrastado: {e}"
+                                let _ = tx.send(Mensagem::Texto(formatar(
+                                    idioma,
+                                    Chave::NaoLeuArrastado,
+                                    &[&e.to_string()],
                                 )));
                             }
                         }
@@ -3476,6 +3880,7 @@ impl Render for Farol {
             }))
             .flex()
             .size_full()
+            .overflow_hidden()
             .bg(degrade(180.0, tema.fundo2, tema.fundo))
             .font_family("Segoe UI")
             .child(
@@ -3526,11 +3931,11 @@ impl Render for Farol {
                                     ),
                             ),
                     )
-                    .child(self.item_menu(cx, Tela::Painel, "Painel"))
-                    .child(self.item_menu(cx, Tela::Apps, "Apps"))
-                    .child(self.item_menu(cx, Tela::Arquivos, "Arquivos"))
-                    .child(self.item_menu(cx, Tela::Atalhos, "Atalhos"))
-                    .child(self.item_menu(cx, Tela::Ajustes, "Ajustes"))
+                    .child(self.item_menu(cx, Tela::Painel, self.t(Chave::Painel)))
+                    .child(self.item_menu(cx, Tela::Apps, self.t(Chave::Apps)))
+                    .child(self.item_menu(cx, Tela::Arquivos, self.t(Chave::Arquivos)))
+                    .child(self.item_menu(cx, Tela::Atalhos, self.t(Chave::Atalhos)))
+                    .child(self.item_menu(cx, Tela::Ajustes, self.t(Chave::Ajustes)))
                     .child(div().flex_1())
                     .child(
                         div()
@@ -3549,9 +3954,9 @@ impl Render for Farol {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.executar(Acao::Tema, cx)))
                             .child(if self.escuro {
-                                "Tema claro"
+                                self.t(Chave::TemaClaro)
                             } else {
-                                "Tema escuro"
+                                self.t(Chave::TemaEscuro)
                             }),
                     )
                     .child(
@@ -3561,12 +3966,12 @@ impl Render for Farol {
                             .text_color(rgb(tema.suave))
                             .child(if self.conectado {
                                 if self.demo {
-                                    "● Exemplo"
+                                    self.t(Chave::SeloExemplo)
                                 } else {
-                                    "● Online"
+                                    self.t(Chave::SeloOnline)
                                 }
                             } else {
-                                "○ Desconectado"
+                                self.t(Chave::SeloDesconectado)
                             }),
                     ),
             )
@@ -3774,6 +4179,15 @@ pub fn executar() {
     if restaurar_instancia_existente() {
         return;
     }
+    // Sem DirectComposition: com WS_EX_NOREDIRECTIONBITMAP a
+    // superfície do GPUI nasce no tamanho padrão do Windows,
+    // maior que a janela, e fica uma moldura transparente com
+    // sombra atrás do Farol aberto, cortando o conteúdo na
+    // direita. Foi a causa provada no GearFree, chave lida na
+    // fonte do GPUI vendorizado em platform/windows. Com a
+    // troca normal do HWND a superfície é exatamente a área
+    // cliente, sem moldura em nenhum estado.
+    std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "1");
     // A configuração é lida antes de criar a janela para ela já
     // nascer sem aparecer e minimizar direto para a bandeja,
     // sem piscar na tela nem na barra de tarefas.

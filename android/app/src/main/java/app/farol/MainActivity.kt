@@ -45,6 +45,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.io.File
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
@@ -118,6 +119,7 @@ class MainActivity : Activity() {
     private lateinit var conteudo: LinearLayout
     private lateinit var barra: LinearLayout
     private lateinit var aviso: TextView
+    private lateinit var botaoTema: Button
     private lateinit var progresso: ProgressBar
 
     // Paleta da prévia.
@@ -137,6 +139,12 @@ class MainActivity : Activity() {
         get() = if (temaEscuro) Color.rgb(28, 43, 55) else Color.rgb(244, 248, 250)
     private val corDestaque: Int = Color.rgb(11, 126, 164)
     private val corVerde: Int = Color.rgb(10, 160, 110)
+
+    override fun attachBaseContext(base: Context) {
+        // Idioma fixado nos Ajustes vale desde a abertura. No
+        // modo sistema, o Android resolve pelos recursos.
+        super.attachBaseContext(Idioma.aplicar(base))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -219,7 +227,7 @@ class MainActivity : Activity() {
         setContentView(raiz)
         aplicarTema()
         if (sessionId == 0L) {
-            mostrarAviso("O núcleo Rust não carregou neste aparelho. Reinstale o app.")
+            mostrarAviso(getString(R.string.nucleo_nao_carregou_reinstale))
         }
 
         if (prefs.getBoolean(CHAVE_DIGITAL, false) && digitalDisponivel()) {
@@ -327,7 +335,7 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean(BackupAutomatico.CHAVE_ATIVO, false).apply()
                 telaAjustes()
             }
-            mostrarAviso("Sem permissão para ler as fotos, o backup não rodou.")
+            mostrarAviso(getString(R.string.sem_permissao_fotos))
         }
     }
 
@@ -458,7 +466,7 @@ class MainActivity : Activity() {
             )
             if (icone != 0) setImageResource(icone)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            contentDescription = "Farol"
+            contentDescription = getString(R.string.app_name)
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
                     outline.setRoundRect(
@@ -475,22 +483,23 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         tituloCabecalho = TextView(this).apply {
-            text = "Farol"
+            text = getString(R.string.app_name)
             textSize = 19f
             typeface = Typeface.DEFAULT_BOLD
         }
         subtituloCabecalho = TextView(this).apply {
-            text = "Cliente independente para o seu servidor"
+            text = getString(R.string.cabecalho_subtitulo)
             textSize = 12f
         }
         textos.addView(tituloCabecalho)
         textos.addView(subtituloCabecalho)
         linha.addView(textos)
-        linha.addView(botaoPequeno("Tema") {
+        botaoTema = botaoPequeno(getString(R.string.tema)) {
             prefs.edit().putBoolean(CHAVE_TEMA, !temaEscuro).apply()
             aplicarTema()
             abrir(telaAtual)
-        })
+        }
+        linha.addView(botaoTema)
         return linha
     }
 
@@ -519,7 +528,7 @@ class MainActivity : Activity() {
         listOf("Painel", "Apps", "Arquivos", "Atalhos", "Ajustes").forEach { rotulo ->
             val ativo = rotulo == telaAtual
             barra.addView(Button(this).apply {
-                text = rotulo
+                text = rotuloTela(rotulo)
                 textSize = 11f
                 isAllCaps = false
                 typeface = Typeface.DEFAULT_BOLD
@@ -538,6 +547,33 @@ class MainActivity : Activity() {
                 setOnClickListener { abrir(rotulo) }
             })
         }
+    }
+
+    // Nome visível de cada tela. O identificador interno continua
+    // o mesmo em qualquer idioma, para a pilha do voltar e a
+    // navegação não dependerem do texto mostrado.
+    private fun rotuloTela(tela: String): String = getString(
+        when (tela) {
+            "Painel" -> R.string.nav_painel
+            "Apps" -> R.string.nav_apps
+            "Arquivos" -> R.string.nav_arquivos
+            "Atalhos" -> R.string.nav_atalhos
+            "Ajustes" -> R.string.nav_ajustes
+            else -> R.string.conectar
+        }
+    )
+
+    private fun localeAtual(): Locale =
+        resources.configuration.locales[0] ?: Locale.getDefault()
+
+    // Troca o idioma na hora, sem recriar a atividade: sessão,
+    // pilha do voltar, pasta aberta e backup continuam intactos.
+    private fun aplicarIdioma(escolha: String) {
+        prefs.edit().putString(Idioma.CHAVE, escolha).apply()
+        Idioma.aplicarNaTela(this)
+        botaoTema.text = getString(R.string.tema)
+        telaAjustes()
+        mostrarAviso(getString(R.string.idioma_aplicado))
     }
 
     private fun cartao(): LinearLayout {
@@ -886,7 +922,7 @@ class MainActivity : Activity() {
         aoResponder: (JSONObject) -> Unit
     ) {
         if (sessionId == 0L) {
-            val mensagem = "O núcleo Rust não carregou neste aparelho."
+            val mensagem = getString(R.string.nucleo_nao_carregou)
             if (aoFalhar != null) aoFalhar(mensagem) else mostrarAviso(mensagem)
             return
         }
@@ -899,7 +935,7 @@ class MainActivity : Activity() {
                 android.util.Log.e("Farol", "Comando do núcleo falhou", e)
                 runOnUiThread {
                     progresso.visibility = View.GONE
-                    val mensagem = "O núcleo falhou ao responder. Tente de novo."
+                    val mensagem = getString(R.string.nucleo_falhou_responder)
                     if (aoFalhar != null) aoFalhar(mensagem) else mostrarAviso(mensagem)
                 }
                 return@execute
@@ -907,7 +943,8 @@ class MainActivity : Activity() {
             val resp = try {
                 JSONObject(raw ?: "{}")
             } catch (e: Exception) {
-                JSONObject().put("ok", false).put("error", "Resposta ilegível do núcleo.")
+                JSONObject().put("ok", false)
+                        .put("error", getString(R.string.resposta_ilegivel_nucleo))
             }
             runOnUiThread {
                 progresso.visibility = View.GONE
@@ -915,12 +952,15 @@ class MainActivity : Activity() {
                     if (resp.optBoolean("ok")) {
                         aoResponder(resp.optJSONObject("data") ?: JSONObject())
                     } else {
-                        val mensagem = resp.optString("error", "Algo deu errado.")
+                        val mensagem = TextosNucleo.traduzir(
+                            this,
+                            resp.optString("error", getString(R.string.algo_deu_errado))
+                        )
                         if (aoFalhar != null) aoFalhar(mensagem) else mostrarAviso(mensagem)
                     }
                 } catch (e: Throwable) {
                     android.util.Log.e("Farol", "Desenho da resposta falhou", e)
-                    mostrarAviso("Algo deu errado ao mostrar a resposta. Tente de novo.")
+                    mostrarAviso(getString(R.string.algo_deu_errado_mostrar))
                 }
             }
         }
@@ -936,10 +976,15 @@ class MainActivity : Activity() {
         val resp = try {
             JSONObject(raw ?: "{}")
         } catch (e: Exception) {
-            throw IllegalStateException("Resposta ilegível do núcleo.")
+            throw IllegalStateException(getString(R.string.resposta_ilegivel_nucleo))
         }
         if (!resp.optBoolean("ok")) {
-            throw IllegalStateException(resp.optString("error", "Algo deu errado."))
+            throw IllegalStateException(
+                TextosNucleo.traduzir(
+                    this,
+                    resp.optString("error", getString(R.string.algo_deu_errado))
+                )
+            )
         }
         return resp.optJSONObject("data") ?: JSONObject()
     }
@@ -971,7 +1016,7 @@ class MainActivity : Activity() {
 
     private fun guardarSenha(senha: String) {
         if (!CofreSenha.guardar(prefs, senha)) {
-            mostrarAviso("Não deu para guardar a senha neste aparelho.")
+            mostrarAviso(getString(R.string.nao_deu_guardar_senha))
         }
     }
 
@@ -992,12 +1037,15 @@ class MainActivity : Activity() {
     private fun telaBloqueado() {
         renderizacaoAtual += 1
         telaAtual = "Bloqueado"
-        atualizarCabecalho("Farol", "Desbloqueio por digital")
+        atualizarCabecalho(
+            getString(R.string.app_name),
+            getString(R.string.desbloqueio_digital)
+        )
         conteudo.removeAllViews()
         val cartao = cartao()
-        rotuloForte("Confirme sua digital", cartao)
-        rotuloSuave("Use sua digital para abrir o app.", cartao)
-        botaoPrincipal("Usar a digital", cartao) { pedirDigital() }
+        rotuloForte(getString(R.string.confirme_digital), cartao)
+        rotuloSuave(getString(R.string.use_digital_abrir), cartao)
+        botaoPrincipal(getString(R.string.usar_digital), cartao) { pedirDigital() }
     }
 
     private fun pedirDigital() {
@@ -1006,10 +1054,10 @@ class MainActivity : Activity() {
             return
         }
         val prompt = BiometricPrompt.Builder(this)
-            .setTitle("Desbloquear o Farol")
-            .setSubtitle("Use sua digital para continuar")
-            .setNegativeButton("Cancelar", mainExecutor) { _, _ ->
-                mostrarAviso("Desbloqueio cancelado.")
+            .setTitle(getString(R.string.desbloquear_farol))
+            .setSubtitle(getString(R.string.use_digital_continuar))
+            .setNegativeButton(getString(R.string.cancelar), mainExecutor) { _, _ ->
+                mostrarAviso(getString(R.string.desbloqueio_cancelado))
             }
             .build()
         try {
@@ -1024,17 +1072,17 @@ class MainActivity : Activity() {
                 }
 
                 override fun onAuthenticationError(codigo: Int, mensagem: CharSequence?) {
-                    mostrarAviso("Não deu para desbloquear: $mensagem")
+                    mostrarAviso(getString(R.string.nao_deu_desbloquear, mensagem))
                 }
 
                 override fun onAuthenticationFailed() {
-                    mostrarAviso("Digital não reconhecida, tente de novo.")
+                    mostrarAviso(getString(R.string.digital_nao_reconhecida))
                 }
             }
             )
         } catch (e: Throwable) {
             android.util.Log.e("Farol", "Digital falhou ao abrir", e)
-            mostrarAviso("Não deu para abrir a digital. Toque em Usar a digital para tentar de novo.")
+            mostrarAviso(getString(R.string.nao_deu_abrir_digital))
         }
     }
 
@@ -1062,17 +1110,16 @@ class MainActivity : Activity() {
         val tentativa = ++tentativaReconectar
         renderizacaoAtual += 1
         telaAtual = "Conectando"
-        atualizarCabecalho("Conectar", "Reconectando ao último servidor")
+        atualizarCabecalho(
+            getString(R.string.conectar),
+            getString(R.string.reconectando_ultimo)
+        )
         atualizarBarra()
         conteudo.removeAllViews()
         val cartao = cartao()
-        rotuloForte("Conectando...", cartao)
-        rotuloSuave(
-            "Tentando a rede local primeiro e o Tailscale depois, " +
-                "com o endereço, o usuário e a senha guardados.",
-            cartao
-        )
-        botaoSecundario("Conectar manualmente", cartao) {
+        rotuloForte(getString(R.string.conectando), cartao)
+        rotuloSuave(getString(R.string.tentando_rede_local_tailscale), cartao)
+        botaoSecundario(getString(R.string.conectar_manualmente), cartao) {
             tentativaReconectar++
             telaConectar()
         }
@@ -1087,11 +1134,7 @@ class MainActivity : Activity() {
             aoFalhar = { mensagem ->
                 if (tentativa == tentativaReconectar) {
                     telaConectar()
-                    mostrarAviso(
-                        "Não deu para reconectar automaticamente. " +
-                            mensagem +
-                            " Confira os dados e toque em Entrar."
-                    )
+                    mostrarAviso(getString(R.string.nao_deu_reconectar, mensagem))
                 }
             }
         ) {
@@ -1102,16 +1145,15 @@ class MainActivity : Activity() {
     private fun telaConectar() {
         renderizacaoAtual += 1
         telaAtual = "Conectar"
-        atualizarCabecalho("Conectar", "Cliente independente para o seu servidor")
+        atualizarCabecalho(
+            getString(R.string.conectar),
+            getString(R.string.cabecalho_subtitulo)
+        )
         atualizarBarra()
         conteudo.removeAllViews()
         val cartao = cartao()
-        rotuloForte("Como quer conectar?", cartao)
-        rotuloSuave(
-            "Em casa pela rede local, fora de casa pelo Tailscale. " +
-                "O app tenta o endereço local primeiro e cai para o Tailscale sozinho.",
-            cartao
-        )
+        rotuloForte(getString(R.string.como_quer_conectar), cartao)
+        rotuloSuave(getString(R.string.conectar_explicacao), cartao)
         var enderecoLocal = prefs.getString(CHAVE_LOCAL, "") ?: ""
         var enderecoTailscale = prefs.getString(CHAVE_TAILSCALE, "") ?: ""
         var mostrandoLocal = true
@@ -1154,16 +1196,16 @@ class MainActivity : Activity() {
                 }
                 mostrandoLocal = local
                 endereco.setText(if (local) enderecoLocal else enderecoTailscale)
-                endereco.hint = if (local) "192.168.1.10" else "servidor.exemplo.ts.net"
+                endereco.hint = if (local) "192.168.1.10" else getString(R.string.dica_tailscale)
                 pintarSeg()
             }
         }
-        botaoLocal = botaoSeg("Rede local", true)
+        botaoLocal = botaoSeg(getString(R.string.rede_local), true)
         botaoTailscale = botaoSeg("Tailscale", false)
         seg.addView(botaoLocal)
         seg.addView(botaoTailscale)
         cartao.addView(seg)
-        endereco = campo("Endereço do servidor", cartao, dica = "192.168.1.10")
+        endereco = campo(getString(R.string.endereco_servidor), cartao, dica = "192.168.1.10")
         endereco.setText(enderecoLocal)
         pintarSeg()
         fun guardarEnderecos() {
@@ -1173,23 +1215,23 @@ class MainActivity : Activity() {
                 enderecoTailscale = endereco.text.toString()
             }
         }
-        val usuario = campo("Usuário", cartao)
+        val usuario = campo(getString(R.string.usuario), cartao)
         usuario.setText(prefs.getString(CHAVE_USUARIO, ""))
-        val senha = campo("Senha", cartao, senha = true)
+        val senha = campo(getString(R.string.senha), cartao, senha = true)
         val lembrar = prefs.getBoolean(CHAVE_LEMBRAR, false)
         if (lembrar) senha.setText(senhaGuardada())
         var lembrarSenha = lembrar
         val linhaLembrar = linha(cartao, divisor = false)
         textosDaLinha(
             linhaLembrar,
-            "Lembrar a senha neste aparelho",
-            "Guardada cifrada no cofre do Android"
+            getString(R.string.lembrar_senha),
+            getString(R.string.lembrar_senha_detalhe)
         )
         linhaLembrar.addView(interruptor(lembrar) { marcado ->
             lembrarSenha = marcado
             if (!marcado) apagarSenhaGuardada()
         })
-        botaoPrincipal("Entrar", cartao) {
+        botaoPrincipal(getString(R.string.entrar), cartao) {
             val senhaDigitada = senha.text.toString()
             guardarEnderecos()
             prefs.edit()
@@ -1208,7 +1250,7 @@ class MainActivity : Activity() {
             if (!lembrarSenha) senha.text.clear()
             comando(cmd) { entrou(exemplo = false) }
         }
-        botaoSecundario("Procurar na rede local", cartao) {
+        botaoSecundario(getString(R.string.procurar_rede_local), cartao) {
             guardarEnderecos()
             val dica = enderecoLocal.trim().ifEmpty { "192.168.1.1" }
             comando(
@@ -1219,20 +1261,17 @@ class MainActivity : Activity() {
                     val achado = achados.optString(0)
                     enderecoLocal = achado
                     if (mostrandoLocal) endereco.setText(achado)
-                    mostrarAviso("Servidor encontrado na rede local: $achado")
+                    mostrarAviso(getString(R.string.servidor_encontrado, achado))
                 } else {
-                    mostrarAviso(
-                        "Nenhum servidor encontrado na rede local. " +
-                            "Confira se o aparelho está no mesmo wifi de casa."
-                    )
+                    mostrarAviso(getString(R.string.nenhum_servidor_encontrado))
                 }
             }
-            mostrarAviso("Procurando o servidor na rede local...")
+            mostrarAviso(getString(R.string.procurando_servidor))
         }
-        botaoSecundario("Ver com dados de exemplo", cartao) {
+        botaoSecundario(getString(R.string.ver_dados_exemplo), cartao) {
             comando(JSONObject().put("cmd", "demo")) { entrou(exemplo = true) }
         }
-        rotuloSuave("A senha fica guardada de forma segura no celular.", cartao)
+        rotuloSuave(getString(R.string.senha_guardada_segura), cartao)
     }
 
     private fun numeroOuNulo(dados: JSONObject, chave: String): Double? {
@@ -1243,9 +1282,11 @@ class MainActivity : Activity() {
 
     private fun gb(bytes: Double?): String =
         if (bytes == null || bytes.isNaN() || bytes.isInfinite()) {
-            "sem dados"
+            getString(R.string.sem_dados)
         } else {
-            String.format("%.1f GB", bytes / 1_000_000_000.0).replace('.', ',')
+            // Decimal no idioma da tela: 1,5 GB em português e
+            // espanhol, 1.5 GB em inglês.
+            String.format(localeAtual(), "%.1f GB", bytes / 1_000_000_000.0)
         }
 
     private fun medidor(
@@ -1263,7 +1304,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         cartao.addView(TextView(this).apply {
-            text = nome.uppercase()
+            text = nome.uppercase(localeAtual())
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(corSuave)
@@ -1337,13 +1378,12 @@ class MainActivity : Activity() {
         botao.setOnClickListener {
             if (energiaPendente != acao) {
                 energiaPendente = acao
-                botao.text = "Confirmar: $rotulo"
+                botao.text = getString(R.string.confirmar_rotulo, rotulo)
                 mostrarAviso(
-                    if (acao == "restart") {
-                        "Reiniciar derruba os apps por alguns minutos. Toque de novo para confirmar."
-                    } else {
-                        "Desligar para o servidor até alguém ligar de novo. Toque de novo para confirmar."
-                    }
+                    getString(
+                        if (acao == "restart") R.string.reiniciar_aviso
+                        else R.string.desligar_aviso
+                    )
                 )
                 return@setOnClickListener
             }
@@ -1351,10 +1391,15 @@ class MainActivity : Activity() {
             botao.text = rotulo
             comando(JSONObject().put("cmd", "power").put("action", acao)) { dados ->
                 mostrarAviso(
-                    dados.optString("message").ifEmpty {
-                        if (acao == "restart") "Servidor reiniciando."
-                        else "Servidor desligando."
-                    }
+                    TextosNucleo.traduzir(
+                        this,
+                        dados.optString("message").ifEmpty {
+                            getString(
+                                if (acao == "restart") R.string.servidor_reiniciando
+                                else R.string.servidor_desligando
+                            )
+                        }
+                    )
                 )
             }
         }
@@ -1366,34 +1411,39 @@ class MainActivity : Activity() {
         telaAtual = "Painel"
         energiaPendente = null
         atualizarCabecalho(
-            "Painel",
-            if (demo) "Dados de exemplo" else "Servidor conectado"
+            getString(R.string.nav_painel),
+            getString(
+                if (demo) R.string.dados_exemplo else R.string.servidor_conectado
+            )
         )
         atualizarBarra()
         conteudo.removeAllViews()
-        if (demo) selo("Dados de exemplo")
+        if (demo) selo(getString(R.string.dados_exemplo))
         val renderizacao = renderizacaoAtual
         comando(JSONObject().put("cmd", "dashboard")) { dados ->
             if (renderizacao != renderizacaoAtual) return@comando
             val nomeServidor = dados.optString("server_name").trim()
                 .ifEmpty { null }
             if (!demo && nomeServidor != null) {
-                atualizarCabecalho("Painel", nomeServidor)
+                atualizarCabecalho(getString(R.string.nav_painel), nomeServidor)
             }
             val estado = cartao()
             val linhaEstado = linha(estado, divisor = false)
             linhaEstado.addView(pontoEstado(true))
             textosDaLinha(
                 linhaEstado,
-                if (demo) "Servidor de exemplo"
-                else nomeServidor ?: "Seu servidor",
-                if (demo) "Nenhum servidor conectado" else "Conectado"
+                if (demo) getString(R.string.servidor_exemplo)
+                else nomeServidor ?: getString(R.string.seu_servidor),
+                getString(
+                    if (demo) R.string.nenhum_servidor_conectado
+                    else R.string.conectado
+                )
             )
-            linhaEstado.addView(botaoPequeno("Atualizar") { telaPainel() })
+            linhaEstado.addView(botaoPequeno(getString(R.string.atualizar)) { telaPainel() })
             linhaEstado.addView(View(this).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(7), 1)
             })
-            linhaEstado.addView(botaoPequeno("Trocar") {
+            linhaEstado.addView(botaoPequeno(getString(R.string.trocar)) {
                 conectado = false
                 demo = false
                 barra.visibility = View.GONE
@@ -1412,32 +1462,36 @@ class MainActivity : Activity() {
             gradeMedidores(
                 { grade ->
                     medidor(
-                        grade, "CPU",
-                        if (cpu == null) "sem dados" else "${cpu.toInt()}%",
+                        grade, getString(R.string.cpu),
+                        if (cpu == null) getString(R.string.sem_dados) else "${cpu.toInt()}%",
                         cpu?.let { (it / 100.0).toFloat() },
                         ""
                     )
                 },
                 { grade ->
                     medidor(
-                        grade, "Memória", gb(memUsada),
+                        grade, getString(R.string.memoria), gb(memUsada),
                         if (memUsada != null && memTotal != null && memTotal > 0) {
                             (memUsada / memTotal).toFloat()
                         } else {
                             null
                         },
-                        if (memTotal == null) "" else "de ${gb(memTotal)}"
+                        if (memTotal == null) "" else getString(R.string.de_total, gb(memTotal))
                     )
                 }
             )
             gradeMedidores(
                 { grade ->
                     medidor(
-                        grade, disco?.optString("name", "Disco") ?: "Disco",
+                        grade, TextosNucleo.traduzir(
+                            this,
+                            disco?.optString("name", getString(R.string.disco))
+                                ?: getString(R.string.disco)
+                        ),
                         if (discoUsado != null && discoTotal != null && discoTotal > 0) {
                             "${(discoUsado / discoTotal * 100).toInt()}%"
                         } else {
-                            "sem dados"
+                            getString(R.string.sem_dados)
                         },
                         if (discoUsado != null && discoTotal != null && discoTotal > 0) {
                             (discoUsado / discoTotal).toFloat()
@@ -1445,7 +1499,7 @@ class MainActivity : Activity() {
                             null
                         },
                         if (discoUsado != null && discoTotal != null && discoTotal > 0) {
-                            "${gb(discoTotal - discoUsado)} livres"
+                            getString(R.string.livres, gb(discoTotal - discoUsado))
                         } else {
                             ""
                         }
@@ -1453,10 +1507,10 @@ class MainActivity : Activity() {
                 },
                 { grade ->
                     medidor(
-                        grade, "Temperatura",
-                        if (temp == null) "sem dados" else "${temp.toInt()} °C",
+                        grade, getString(R.string.temperatura),
+                        if (temp == null) getString(R.string.sem_dados) else "${temp.toInt()} °C",
                         temp?.let { (it / 100.0).toFloat() },
-                        if (temp == null) "" else "dentro do normal"
+                        if (temp == null) "" else getString(R.string.dentro_do_normal)
                     )
                 }
             )
@@ -1467,20 +1521,27 @@ class MainActivity : Activity() {
                 linhaDisco.addView(iconeColorido("D", corDestaque))
                 textosDaLinha(
                     linhaDisco,
-                    extra.optString("name", "Disco"),
-                    "${gb(numeroOuNulo(extra, "used_bytes"))} de ${gb(numeroOuNulo(extra, "total_bytes"))}"
+                    TextosNucleo.traduzir(this, extra.optString("name", getString(R.string.disco))),
+                    getString(
+                        R.string.usados_detalhe,
+                        gb(numeroOuNulo(extra, "used_bytes")),
+                        gb(numeroOuNulo(extra, "total_bytes"))
+                    )
                 )
             }
             val rede = cartao()
-            rotuloForte("Rede agora", rede)
+            rotuloForte(getString(R.string.rede_agora), rede)
             val down = numeroOuNulo(dados, "net_down_bps")?.div(1_000_000.0)
             val up = numeroOuNulo(dados, "net_up_bps")?.div(1_000_000.0)
             rotuloSuave(
                 if (down == null && up == null) {
-                    "sem dados"
+                    getString(R.string.sem_dados)
                 } else {
-                    "Download ${(down ?: 0.0).toInt()} Mb/s · " +
-                        "Upload ${(up ?: 0.0).toInt()} Mb/s"
+                    getString(
+                        R.string.download_upload,
+                        (down ?: 0.0).toInt(),
+                        (up ?: 0.0).toInt()
+                    )
                 },
                 rede
             )
@@ -1488,11 +1549,11 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(-1, -2)
             }
-            botaoEnergia(energia, "Reiniciar servidor", "restart")
+            botaoEnergia(energia, getString(R.string.reiniciar_servidor), "restart")
             energia.addView(View(this).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(10), 1)
             })
-            botaoEnergia(energia, "Desligar", "shutdown")
+            botaoEnergia(energia, getString(R.string.desligar), "shutdown")
             conteudo.addView(energia)
         }
     }
@@ -1509,10 +1570,10 @@ class MainActivity : Activity() {
     private fun telaApps() {
         renderizacaoAtual += 1
         telaAtual = "Apps"
-        atualizarCabecalho("Apps", "Ligar, desligar, reiniciar e logs")
+        atualizarCabecalho(getString(R.string.nav_apps), getString(R.string.apps_subtitulo))
         atualizarBarra()
         conteudo.removeAllViews()
-        if (demo) selo("Dados de exemplo")
+        if (demo) selo(getString(R.string.dados_exemplo))
         val renderizacao = renderizacaoAtual
         comando(JSONObject().put("cmd", "apps")) { dados ->
             if (renderizacao != renderizacaoAtual) return@comando
@@ -1520,7 +1581,7 @@ class MainActivity : Activity() {
             apps = lista
             if (lista.length() == 0) {
                 val vazio = cartao()
-                rotuloSuave("Nenhum app carregado ainda.", vazio)
+                rotuloSuave(getString(R.string.nenhum_app_carregado), vazio)
             }
             val cartao = if (lista.length() > 0) cartao() else null
             for (i in 0 until lista.length()) {
@@ -1533,21 +1594,24 @@ class MainActivity : Activity() {
                 linhaApp.addView(
                     iconeApp(
                         app,
-                        titulo.take(1).uppercase().ifEmpty { "A" },
+                        titulo.take(1).uppercase(localeAtual()).ifEmpty { "A" },
                         corDoApp(id)
                     )
                 )
                 val descricao = when (id.lowercase()) {
-                    "jellyfin" -> "Filmes e séries"
-                    "qbittorrent" -> "Downloads"
-                    "domus" -> "Casa inteligente"
-                    "tailscale" -> "Acesso de fora de casa"
-                    "openclaw" -> "Assistente"
+                    "jellyfin" -> getString(R.string.filmes_series)
+                    "qbittorrent" -> getString(R.string.downloads)
+                    "domus" -> getString(R.string.casa_inteligente)
+                    "tailscale" -> getString(R.string.acesso_fora_casa)
+                    "openclaw" -> getString(R.string.assistente)
                     else -> ""
                 }
                 textosDaLinha(
                     linhaApp, titulo,
-                    listOf(descricao, if (rodando) "ligado" else "desligado")
+                    listOf(
+                        descricao,
+                        getString(if (rodando) R.string.ligado else R.string.desligado)
+                    )
                         .filter { it.isNotEmpty() }.joinToString(" · ")
                 )
                 linhaApp.addView(pontoEstado(rodando))
@@ -1561,7 +1625,7 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(dp(53), dp(0), 0, dp(8))
                 }
-                acoes.addView(botaoPequeno("Reiniciar") {
+                acoes.addView(botaoPequeno(getString(R.string.reiniciar)) {
                     comando(
                         JSONObject().put("cmd", "app_status").put("id", id)
                             .put("action", "restart")
@@ -1581,13 +1645,16 @@ class MainActivity : Activity() {
                         setMargins(dp(53), dp(0), 0, dp(10))
                     }
                 }
-                acoes.addView(botaoPequeno("Ver logs") {
+                acoes.addView(botaoPequeno(getString(R.string.ver_logs)) {
                     if (caixaLogs.visibility == View.VISIBLE) {
                         caixaLogs.visibility = View.GONE
                     } else {
                         comando(JSONObject().put("cmd", "app_logs").put("id", id)) { resp ->
-                            caixaLogs.text = resp.optString("logs")
-                                .ifEmpty { "Sem logs para mostrar." }
+                            caixaLogs.text = TextosNucleo.traduzir(
+                                this,
+                                resp.optString("logs")
+                                    .ifEmpty { getString(R.string.sem_logs) }
+                            )
                             caixaLogs.visibility = View.VISIBLE
                         }
                     }
@@ -1601,7 +1668,7 @@ class MainActivity : Activity() {
                     })
                 }
             }
-            rotuloSuave("Ligar, desligar, reiniciar e logs em cada app.")
+            rotuloSuave(getString(R.string.apps_rodape))
         }
     }
 
@@ -1620,7 +1687,8 @@ class MainActivity : Activity() {
                 cursor.getString(coluna)?.let { return it }
             }
         }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "arquivo"
+        return uri.lastPathSegment?.substringAfterLast('/')
+            ?: getString(R.string.arquivo_padrao)
     }
 
     private fun enviarArquivo(uri: Uri) {
@@ -1637,11 +1705,11 @@ class MainActivity : Activity() {
             runOnUiThread {
                 progresso.visibility = View.GONE
                 if (bytes == null) {
-                    mostrarAviso("Não deu para ler o arquivo escolhido.")
+                    mostrarAviso(getString(R.string.nao_deu_ler_arquivo))
                     return@runOnUiThread
                 }
                 if (bytes.size > LIMITE_ENVIO) {
-                    mostrarAviso("Arquivo grande demais para esta versão, o limite é 200 MB.")
+                    mostrarAviso(getString(R.string.arquivo_grande_demais))
                     return@runOnUiThread
                 }
                 comando(
@@ -1650,7 +1718,7 @@ class MainActivity : Activity() {
                         .put("filename", nome)
                         .put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
                 ) {
-                    mostrarAviso("Arquivo enviado: $nome")
+                    mostrarAviso(getString(R.string.arquivo_enviado, nome))
                     telaArquivos()
                 }
             }
@@ -1670,11 +1738,11 @@ class MainActivity : Activity() {
      */
     private fun pedirBackupFotos() {
         if (backupRodando) {
-            mostrarAviso("O backup de fotos já está rodando.")
+            mostrarAviso(getString(R.string.backup_ja_rodando))
             return
         }
         if (demo) {
-            mostrarAviso("Entre no servidor de verdade para fazer o backup de fotos.")
+            mostrarAviso(getString(R.string.entre_servidor_backup))
             return
         }
         val permissao = permissaoFotos()
@@ -1689,7 +1757,7 @@ class MainActivity : Activity() {
         if (backupRodando) return
         backupRodando = true
         progresso.visibility = View.VISIBLE
-        mostrarAviso("Procurando fotos novas no aparelho...")
+        mostrarAviso(getString(R.string.procurando_fotos_novas))
         executor.execute {
             val resultado = BackupFotos.executar(this, prefs, ::comandoSync) { progressoFoto ->
                 runOnUiThread { mostrarAviso(progressoFoto) }
@@ -1697,7 +1765,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 backupRodando = false
                 progresso.visibility = View.GONE
-                mostrarAviso(resultado.resumo())
+                mostrarAviso(resultado.resumo(this))
             }
         }
     }
@@ -1718,12 +1786,14 @@ class MainActivity : Activity() {
         val soCarregando = prefs.getBoolean(BackupAutomatico.CHAVE_CARREGANDO, false)
         if (BackupAutomatico.agendar(this, soCarregando)) {
             mostrarAviso(
-                "Backup automático ligado: a cada 6 horas, com rede" +
-                    if (soCarregando) " e o aparelho carregando." else "."
+                getString(
+                    if (soCarregando) R.string.backup_automatico_ligado_carregando
+                    else R.string.backup_automatico_ligado
+                )
             )
         } else {
             prefs.edit().putBoolean(BackupAutomatico.CHAVE_ATIVO, false).apply()
-            mostrarAviso("Não deu para agendar o backup automático neste aparelho.")
+            mostrarAviso(getString(R.string.nao_deu_agendar_backup))
         }
         if (telaAtual == "Ajustes") telaAjustes()
     }
@@ -1774,23 +1844,35 @@ class MainActivity : Activity() {
         renderizacaoAtual += 1
         telaAtual = "Arquivos"
         escolhendoPasta = true
-        atualizarCabecalho("Arquivos", "Escolha um disco ou pasta")
+        atualizarCabecalho(
+            getString(R.string.nav_arquivos),
+            getString(R.string.arquivos_escolha_subtitulo)
+        )
         atualizarBarra()
         conteudo.removeAllViews()
-        if (demo) selo("Dados de exemplo")
-        rotuloSuave("Toque num disco ou pasta para abrir. O Farol lembra o último escolhido.")
+        if (demo) selo(getString(R.string.dados_exemplo))
+        rotuloSuave(getString(R.string.toque_disco_pasta))
         val renderizacao = renderizacaoAtual
         comando(JSONObject().put("cmd", "roots")) { dados ->
             if (renderizacao != renderizacaoAtual) return@comando
             val lista = dados.optJSONArray("items") ?: JSONArray()
             if (lista.length() == 0) {
                 val vazio = cartao()
-                rotuloSuave("Nenhuma pasta inicial foi devolvida pelo servidor.", vazio)
+                rotuloSuave(getString(R.string.nenhuma_pasta_inicial), vazio)
             }
             for (i in 0 until lista.length()) {
                 val item = lista.getJSONObject(i)
-                val nome = item.optString("name").ifEmpty { "Pasta" }
+                val nomeBruto = item.optString("name").ifEmpty { getString(R.string.pasta) }
                 val destino = item.optString("path")
+                // Dados e Mídia são os nomes que o núcleo dá para
+                // /DATA e /Media; na tela saem no idioma escolhido.
+                val nome = when {
+                    destino == "/DATA" && nomeBruto == "Dados" ->
+                        getString(R.string.dados_pasta)
+                    destino == "/Media" && nomeBruto == "Mídia" ->
+                        getString(R.string.midia_pasta)
+                    else -> nomeBruto
+                }
                 val cartao = cartao()
                 val ehDisco = item.optString("kind") == "disk"
                 val linhaPasta = linha(cartao, divisor = false)
@@ -1800,13 +1882,18 @@ class MainActivity : Activity() {
                     val usado = numeroOuNulo(item, "used_bytes")
                     val total = numeroOuNulo(item, "total_bytes")
                     val detalhe = if (usado != null && total != null && total > 0) {
-                        "${gb(usado)} de ${gb(total)} usados"
+                        getString(R.string.usados_detalhe, gb(usado), gb(total))
                     } else {
                         destino
                     }
                     textosDaLinha(linhaPasta, nome, detalhe)
                 } else {
-                    linhaPasta.addView(iconeColorido("P", corDaPasta(nome)))
+                    linhaPasta.addView(
+                        iconeColorido(
+                            getString(R.string.pasta).take(1),
+                            corDaPasta(nomeBruto)
+                        )
+                    )
                     textosDaLinha(linhaPasta, nome, destino)
                 }
                 linhaPasta.addView(TextView(this).apply {
@@ -1833,7 +1920,7 @@ class MainActivity : Activity() {
                                 setMargins(0, dp(4), 0, dp(2))
                             }
                         })
-                        rotuloSuave("$pct% do disco em uso", cartao)
+                        rotuloSuave(getString(R.string.pct_disco_uso, pct), cartao)
                     }
                 }
                 if (destino.isNotEmpty()) {
@@ -1858,10 +1945,13 @@ class MainActivity : Activity() {
         }
         renderizacaoAtual += 1
         telaAtual = "Arquivos"
-        atualizarCabecalho("Arquivos", "Enviar e baixar do servidor")
+        atualizarCabecalho(
+            getString(R.string.nav_arquivos),
+            getString(R.string.arquivos_enviar_subtitulo)
+        )
         atualizarBarra()
         conteudo.removeAllViews()
-        if (demo) selo("Dados de exemplo")
+        if (demo) selo(getString(R.string.dados_exemplo))
         val acoes = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
@@ -1869,7 +1959,7 @@ class MainActivity : Activity() {
             }
         }
         val enviar = Button(this).apply {
-            text = "Enviar arquivo"
+            text = getString(R.string.enviar_arquivo)
             textSize = 14.5f
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
@@ -1885,7 +1975,10 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(10), 1)
         })
         val voltar = Button(this).apply {
-            text = if (caminho != raizAtual) "Voltar uma pasta" else "Nova pasta"
+            text = getString(
+                if (caminho != raizAtual) R.string.voltar_uma_pasta
+                else R.string.nova_pasta
+            )
             textSize = 14.5f
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
@@ -1903,7 +1996,7 @@ class MainActivity : Activity() {
                     guardarPasta()
                     telaArquivos()
                 } else {
-                    mostrarAviso("Criar pasta pelo app ainda não entrou nesta versão.")
+                    mostrarAviso(getString(R.string.criar_pasta_ainda_nao))
                 }
             }
         }
@@ -1917,12 +2010,12 @@ class MainActivity : Activity() {
             }
         }
         linhaPastaAtual.addView(TextView(this).apply {
-            text = "Pasta: $caminho"
+            text = getString(R.string.pasta_atual, caminho)
             textSize = 12.5f
             setTextColor(corSuave)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
-        linhaPastaAtual.addView(botaoPequeno("Pastas") { registrarPasso(); telaPastas() })
+        linhaPastaAtual.addView(botaoPequeno(getString(R.string.pastas)) { registrarPasso(); telaPastas() })
         conteudo.addView(linhaPastaAtual)
         val renderizacao = renderizacaoAtual
         comando(JSONObject().put("cmd", "files").put("path", caminho)) { dados ->
@@ -1930,16 +2023,22 @@ class MainActivity : Activity() {
             val lista = dados.optJSONArray("items") ?: JSONArray()
             val cartao = cartao()
             if (lista.length() == 0) {
-                rotuloSuave("Esta pasta está vazia.", cartao)
+                rotuloSuave(getString(R.string.esta_pasta_vazia), cartao)
             }
             for (i in 0 until lista.length()) {
                 val item = lista.getJSONObject(i)
-                val nome = item.optString("name")
+                val nomeBruto = item.optString("name")
+                val nome = nomeDeExemplo(nomeBruto)
                 val ultimo = i == lista.length() - 1
                 val linhaItem = linha(cartao, divisor = !ultimo)
                 if (item.optBoolean("is_dir")) {
-                    linhaItem.addView(iconeColorido("P", corDaPasta(nome)))
-                    textosDaLinha(linhaItem, nome, "Pasta")
+                    linhaItem.addView(
+                        iconeColorido(
+                            getString(R.string.pasta).take(1),
+                            corDaPasta(nomeBruto)
+                        )
+                    )
+                    textosDaLinha(linhaItem, nome, getString(R.string.pasta))
                     linhaItem.addView(TextView(this).apply {
                         text = "›"
                         textSize = 20f
@@ -1953,7 +2052,7 @@ class MainActivity : Activity() {
                         telaArquivos()
                     }
                 } else {
-                    val extensao = nome.substringAfterLast('.', "").lowercase()
+                    val extensao = nomeBruto.substringAfterLast('.', "").lowercase()
                     val cor = when (extensao) {
                         "mp4", "mkv", "avi", "mov" -> corDestaque
                         "pdf" -> corVerde
@@ -1961,13 +2060,13 @@ class MainActivity : Activity() {
                         else -> Color.rgb(51, 65, 85)
                     }
                     linhaItem.addView(
-                        iconeColorido(nome.take(1).uppercase().ifEmpty { "A" }, cor)
+                        iconeColorido(nome.take(1).uppercase(localeAtual()).ifEmpty { "A" }, cor)
                     )
                     textosDaLinha(
                         linhaItem, nome,
                         gb(numeroOuNulo(item, "size_bytes"))
                     )
-                    linhaItem.addView(botaoPequeno("Baixar") {
+                    linhaItem.addView(botaoPequeno(getString(R.string.baixar)) {
                         comando(
                             JSONObject().put("cmd", "download")
                                 .put("path", item.optString("path"))
@@ -1978,46 +2077,67 @@ class MainActivity : Activity() {
                                 )
                                 val destino = java.io.File(
                                     getExternalFilesDir(null),
-                                    resp.optString("filename", nome)
+                                    resp.optString("filename", nomeBruto)
                                 )
                                 destino.writeBytes(bytes)
-                                mostrarAviso("Baixado para ${destino.absolutePath}")
+                                mostrarAviso(getString(R.string.baixado_para, destino.absolutePath))
                             } catch (e: Exception) {
-                                mostrarAviso("Não deu para salvar: ${e.message}")
+                                mostrarAviso(
+                                    getString(
+                                        R.string.nao_deu_salvar,
+                                        e.message ?: getString(R.string.erro_desconhecido)
+                                    )
+                                )
                             }
                         }
                     })
                 }
             }
             val backup = cartao()
-            rotuloForte("Backup de fotos", backup)
+            rotuloForte(getString(R.string.backup_fotos), backup)
             rotuloSuave(
-                "Manda as fotos novas do aparelho para $PASTA_BACKUP_FOTOS " +
-                    "no servidor, no máximo $LIMITE_FOTOS_RODADA por rodada, " +
-                    "sem repetir as já enviadas. O automático fica nos Ajustes.",
+                getString(
+                    R.string.backup_fotos_descricao,
+                    PASTA_BACKUP_FOTOS,
+                    LIMITE_FOTOS_RODADA
+                ),
                 backup
             )
-            botaoSecundario("Backup de fotos agora", backup) { pedirBackupFotos() }
-            rotuloSuave("Baixar salva na pasta do app.")
+            botaoSecundario(getString(R.string.backup_fotos_agora), backup) { pedirBackupFotos() }
+            rotuloSuave(getString(R.string.baixar_salva_pasta_app))
+        }
+    }
+
+    // Nomes de exemplo que o núcleo devolve no modo demonstração,
+    // mostrados no idioma da tela. Fora do exemplo, o nome real do
+    // servidor passa como veio.
+    private fun nomeDeExemplo(nome: String): String {
+        if (!demo) return nome
+        return when (nome) {
+            "Filmes" -> getString(R.string.pasta_filmes)
+            "Fotos" -> getString(R.string.pasta_fotos)
+            "video-exemplo.mp4" -> getString(R.string.video_exemplo_nome)
+            "documento-exemplo.pdf" -> getString(R.string.documento_exemplo_nome)
+            else -> nome
         }
     }
 
     private fun telaAtalhos() {
         renderizacaoAtual += 1
         telaAtual = "Atalhos"
-        atualizarCabecalho("Atalhos", "Seus serviços em um toque")
+        atualizarCabecalho(getString(R.string.nav_atalhos), getString(R.string.atalhos_subtitulo))
         atualizarBarra()
         conteudo.removeAllViews()
-        if (demo) selo("Dados de exemplo")
+        if (demo) selo(getString(R.string.dados_exemplo))
         val renderizacao = renderizacaoAtual
         comando(JSONObject().put("cmd", "apps")) { dados ->
             if (renderizacao != renderizacaoAtual) return@comando
             val lista = dados.optJSONArray("items") ?: JSONArray()
             apps = lista
             val servicos = listOf(
-                Triple("jellyfin", "Jellyfin", "Filmes e séries"),
-                Triple("qbittorrent", "qBittorrent", "Downloads"),
-                Triple("domus", "Domus", "Casa inteligente")
+                Triple("jellyfin", "Jellyfin", getString(R.string.filmes_series)),
+                Triple("qbittorrent", "qBittorrent", getString(R.string.downloads)),
+                Triple("domus", "Domus", getString(R.string.casa_inteligente))
             )
             val cartao = cartao()
             servicos.forEachIndexed { indice, (id, nome, descricao) ->
@@ -2042,7 +2162,8 @@ class MainActivity : Activity() {
                 )
                 textosDaLinha(
                     linhaServico, nome,
-                    if (url != null) descricao else "$descricao · endereço ainda não descoberto"
+                    if (url != null) descricao
+                    else getString(R.string.endereco_nao_descoberto, descricao)
                 )
                 linhaServico.addView(TextView(this).apply {
                     text = "›"
@@ -2058,35 +2179,69 @@ class MainActivity : Activity() {
                 }
             }
             val porque = cartao()
-            rotuloForte("Por que atalhos?", porque)
-            rotuloSuave(
-                "O endereço muda entre casa e Tailscale. O app sabe qual " +
-                    "está valendo e abre cada serviço no endereço certo.",
-                porque
-            )
+            rotuloForte(getString(R.string.por_que_atalhos), porque)
+            rotuloSuave(getString(R.string.atalhos_explicacao), porque)
         }
     }
 
     private fun telaAjustes() {
         renderizacaoAtual += 1
         telaAtual = "Ajustes"
-        atualizarCabecalho("Ajustes", "Tema, conexão e avisos")
+        atualizarCabecalho(getString(R.string.nav_ajustes), getString(R.string.ajustes_subtitulo))
         atualizarBarra()
         conteudo.removeAllViews()
-        if (demo) selo("Dados de exemplo")
+        if (demo) selo(getString(R.string.dados_exemplo))
         val cartao = cartao()
         val linhaTema = linha(cartao)
-        textosDaLinha(linhaTema, "Tema", "Claro, escuro ou seguir o celular")
-        linhaTema.addView(botaoPequeno("Alternar") {
+        textosDaLinha(
+            linhaTema,
+            getString(R.string.tema),
+            getString(R.string.tema_descricao)
+        )
+        linhaTema.addView(botaoPequeno(getString(R.string.alternar)) {
             prefs.edit().putBoolean(CHAVE_TEMA, !temaEscuro).apply()
             aplicarTema()
             telaAjustes()
         })
+        val linhaIdioma = linha(cartao)
+        textosDaLinha(
+            linhaIdioma,
+            getString(R.string.idioma_titulo),
+            getString(R.string.idioma_descricao)
+        )
+        val opcoesIdioma = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(11))
+        }
+        listOf(
+            Idioma.SISTEMA to R.string.idioma_sistema,
+            Idioma.PORTUGUES to R.string.idioma_portugues,
+            Idioma.INGLES to R.string.idioma_english,
+            Idioma.ESPANHOL to R.string.idioma_espanol
+        ).forEach { (codigo, rotuloId) ->
+            val selecionado = Idioma.escolha(this) == codigo
+            opcoesIdioma.addView(botaoPequeno(getString(rotuloId)) {
+                if (!selecionado) aplicarIdioma(codigo)
+            }.apply {
+                if (selecionado) {
+                    setTextColor(corDestaque)
+                    background = fundoArredondado(
+                        if (temaEscuro) Color.rgb(18, 48, 62)
+                        else Color.rgb(224, 240, 247),
+                        12,
+                        corDestaque
+                    )
+                }
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                }
+            })
+        }
+        cartao.addView(opcoesIdioma)
         val linhaConexao = linha(cartao)
         textosDaLinha(
-            linhaConexao, "Reconectar automaticamente",
-            "Ao abrir, volta ao último servidor conectado. " +
-                "Local primeiro, Tailscale depois"
+            linhaConexao, getString(R.string.reconectar_automaticamente),
+            getString(R.string.reconectar_descricao)
         )
         linhaConexao.addView(interruptor(
             prefs.getBoolean(CHAVE_RECONECTAR, true)
@@ -2096,37 +2251,36 @@ class MainActivity : Activity() {
             if (marcado) editor.putBoolean(CHAVE_SAIU, false)
             editor.apply()
             mostrarAviso(
-                if (marcado) {
-                    "Na próxima abertura, o app reconecta sozinho " +
-                        "no último servidor."
-                } else {
-                    "Reconexão automática desligada. " +
-                        "A entrada volta a ser manual."
-                }
+                getString(
+                    if (marcado) R.string.reconectar_ligado_aviso
+                    else R.string.reconectar_desligado_aviso
+                )
             )
         })
         val linhaDigital = linha(cartao, divisor = false)
         if (digitalDisponivel()) {
             textosDaLinha(
-                linhaDigital, "Desbloqueio por digital",
-                "Para abrir o app"
+                linhaDigital, getString(R.string.desbloqueio_digital),
+                getString(R.string.para_abrir_app)
             )
             linhaDigital.addView(interruptor(
                 prefs.getBoolean(CHAVE_DIGITAL, false)
             ) { marcado ->
                 prefs.edit().putBoolean(CHAVE_DIGITAL, marcado).apply()
                 mostrarAviso(
-                    if (marcado) "A digital será pedida na próxima abertura."
-                    else "Desbloqueio por digital desligado."
+                    getString(
+                        if (marcado) R.string.digital_pedida_proxima
+                        else R.string.digital_desligado_aviso
+                    )
                 )
             })
         } else {
             textosDaLinha(
-                linhaDigital, "Desbloqueio por digital",
-                "Não disponível neste aparelho ou sem digital cadastrada"
+                linhaDigital, getString(R.string.desbloqueio_digital),
+                getString(R.string.digital_indisponivel)
             )
             linhaDigital.addView(TextView(this).apply {
-                text = "desligado"
+                text = getString(R.string.desligado)
                 textSize = 13f
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(corTexto)
@@ -2134,11 +2288,11 @@ class MainActivity : Activity() {
         }
 
         val backup = cartao()
-        rotuloForte("Backup automático de fotos", backup)
+        rotuloForte(getString(R.string.backup_automatico_fotos), backup)
         val linhaAuto = linha(backup)
         textosDaLinha(
-            linhaAuto, "Enviar fotos novas sozinho",
-            "A cada 6 horas, com rede"
+            linhaAuto, getString(R.string.enviar_fotos_sozinho),
+            getString(R.string.a_cada_6_horas)
         )
         linhaAuto.addView(interruptor(
             prefs.getBoolean(BackupAutomatico.CHAVE_ATIVO, false)
@@ -2148,13 +2302,13 @@ class MainActivity : Activity() {
                 ligarBackupAutomatico()
             } else {
                 BackupAutomatico.cancelar(this)
-                mostrarAviso("Backup automático desligado.")
+                mostrarAviso(getString(R.string.backup_automatico_desligado))
             }
         })
         val linhaCarregando = linha(backup, divisor = false)
         textosDaLinha(
-            linhaCarregando, "Só com o aparelho carregando",
-            "Espera estar na tomada"
+            linhaCarregando, getString(R.string.so_carregando),
+            getString(R.string.espera_tomada)
         )
         linhaCarregando.addView(interruptor(
             prefs.getBoolean(BackupAutomatico.CHAVE_CARREGANDO, false)
@@ -2163,33 +2317,26 @@ class MainActivity : Activity() {
             if (prefs.getBoolean(BackupAutomatico.CHAVE_ATIVO, false)) {
                 BackupAutomatico.agendar(this, marcado)
                 mostrarAviso(
-                    if (marcado) {
-                        "O backup automático agora espera o aparelho carregar."
-                    } else {
-                        "O backup automático pode rodar sem carregar."
-                    }
+                    getString(
+                        if (marcado) R.string.backup_espera_carregar
+                        else R.string.backup_pode_sem_carregar
+                    )
                 )
             }
         })
         rotuloSuave(
-            "Usa os endereços, o usuário e a senha guardados, e manda as " +
-                "fotos novas para " + BackupFotos.PASTA + " no servidor, no " +
-                "máximo " + BackupFotos.LIMITE_RODADA + " por rodada, sem " +
-                "repetir as já enviadas. Para funcionar, a senha precisa " +
-                "estar lembrada neste aparelho: marque Lembrar a senha na " +
-                "tela de conectar e entre uma vez. Sem a senha guardada, " +
-                "o backup automático não roda.",
+            getString(
+                R.string.backup_automatico_descricao,
+                BackupFotos.PASTA,
+                BackupFotos.LIMITE_RODADA
+            ),
             backup
         )
 
         val apoio = cartao()
-        rotuloForte("Apoie o Farol", apoio)
-        rotuloSuave(
-            "O Farol é gratuito e sem anúncios. Se ele te ajuda, " +
-                "você pode apoiar o desenvolvimento com um café no Ko-fi.",
-            apoio
-        )
-        botaoPrincipal("Apoiar no Ko-fi", apoio) {
+        rotuloForte(getString(R.string.apoie_farol), apoio)
+        rotuloSuave(getString(R.string.apoie_descricao), apoio)
+        botaoPrincipal(getString(R.string.apoiar_kofi), apoio) {
             startActivity(
                 Intent(
                     Intent.ACTION_VIEW,
@@ -2199,24 +2346,22 @@ class MainActivity : Activity() {
         }
 
         val sobre = cartao()
-        rotuloForte("Sobre", sobre)
+        rotuloForte(getString(R.string.sobre), sobre)
         val versao = try {
             RustCore.nativeVersion() ?: "0.2.2"
         } catch (e: UnsatisfiedLinkError) {
             "0.2.2"
         }
-        rotuloSuave(
-            "Farol, cliente independente para ZimaOS, sem código nem " +
-                "marca do app oficial. Atualização pelo GitHub. Versão $versao.",
-            sobre
-        )
-        botaoSecundario("Procurar atualização", sobre) {
+        rotuloSuave(getString(R.string.sobre_descricao, versao), sobre)
+        botaoSecundario(getString(R.string.procurar_atualizacao), sobre) {
             comando(
                 JSONObject().put("cmd", "check_update").put("repo", "")
             ) { dados ->
                 val mensagem = dados.optString("message")
                 when {
-                    mensagem.isNotEmpty() -> mostrarAviso(mensagem)
+                    mensagem.isNotEmpty() -> mostrarAviso(
+                        TextosNucleo.traduzir(this, mensagem)
+                    )
                     dados.optBoolean("newer") -> {
                         val versaoNova = dados.optString("latest")
                         val urlApk = dados.optString("apk_url")
@@ -2224,42 +2369,41 @@ class MainActivity : Activity() {
                             atualizacaoVersao = ""
                             atualizacaoUrl = ""
                             mostrarAviso(
-                                "Há uma versão nova: $versaoNova, mas a " +
-                                    "release não traz APK para baixar."
+                                getString(R.string.versao_nova_sem_apk, versaoNova)
                             )
                         } else {
                             atualizacaoVersao = versaoNova
                             atualizacaoUrl = urlApk
                             telaAjustes()
                             mostrarAviso(
-                                "Há uma versão nova: $versaoNova. " +
-                                    "Use Baixar e instalar aqui nos Ajustes."
+                                getString(R.string.versao_nova_use_baixar, versaoNova)
                             )
                         }
                     }
                     else -> {
                         atualizacaoVersao = ""
                         atualizacaoUrl = ""
-                        mostrarAviso("Você já está na versão mais nova.")
+                        mostrarAviso(getString(R.string.ja_versao_mais_nova))
                     }
                 }
             }
         }
         if (atualizacaoUrl.isNotEmpty()) {
             rotuloSuave(
-                "Versão nova disponível: $atualizacaoVersao. O APK baixa " +
-                    "da release do GitHub e o Android pede a sua " +
-                    "confirmação para instalar. Nada é instalado em silêncio.",
+                getString(R.string.versao_nova_disponivel, atualizacaoVersao),
                 sobre
             )
             botaoPrincipal(
-                if (baixandoAtualizacao) "Baixando atualização..." else "Baixar e instalar",
+                getString(
+                    if (baixandoAtualizacao) R.string.baixando_atualizacao_botao
+                    else R.string.baixar_instalar
+                ),
                 sobre
             ) {
                 baixarEInstalarAtualizacao()
             }
         }
-        botaoSecundario("Apagar endereços e senha guardados", sobre) {
+        botaoSecundario(getString(R.string.apagar_dados_guardados), sobre) {
             prefs.edit()
                 .remove(CHAVE_LOCAL)
                 .remove(CHAVE_TAILSCALE)
@@ -2270,10 +2414,10 @@ class MainActivity : Activity() {
             apagarSenhaGuardada()
             prefs.edit().putBoolean(BackupAutomatico.CHAVE_ATIVO, false).apply()
             BackupAutomatico.cancelar(this)
-            mostrarAviso("Dados guardados apagados e backup automático desligado.")
+            mostrarAviso(getString(R.string.dados_apagados_aviso))
             telaAjustes()
         }
-        botaoSecundario("Sair da conta", sobre) {
+        botaoSecundario(getString(R.string.sair_conta), sobre) {
             prefs.edit().putBoolean(CHAVE_SAIU, true).apply()
             comando(JSONObject().put("cmd", "logout")) {
                 conectado = false
@@ -2295,11 +2439,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 26 &&
             !packageManager.canRequestPackageInstalls()
         ) {
-            mostrarAviso(
-                "Falta permitir que o Farol instale atualizações. " +
-                    "Ative a permissão na tela que vai abrir, volte " +
-                    "aqui e toque em Baixar e instalar de novo."
-            )
+            mostrarAviso(getString(R.string.falta_permitir_instalar))
             try {
                 startActivity(
                     Intent(
@@ -2308,17 +2448,13 @@ class MainActivity : Activity() {
                     )
                 )
             } catch (e: Exception) {
-                mostrarAviso(
-                    "Falta permitir que o Farol instale atualizações. " +
-                        "Abra Ajustes do Android, Apps, Farol, e ative " +
-                        "a permissão de instalar apps desconhecidos."
-                )
+                mostrarAviso(getString(R.string.falta_permitir_instalar_manual))
             }
             return
         }
         baixandoAtualizacao = true
         progresso.visibility = View.VISIBLE
-        mostrarAviso("Baixando a atualização...")
+        mostrarAviso(getString(R.string.baixando_atualizacao))
         telaAjustes()
         val url = atualizacaoUrl
         executor.execute {
@@ -2334,7 +2470,7 @@ class MainActivity : Activity() {
                     }
                 }
                 if (destino.length() == 0L) {
-                    throw IllegalStateException("o arquivo baixado veio vazio")
+                    throw IllegalStateException(getString(R.string.arquivo_baixado_vazio))
                 }
                 val instalador = packageManager.packageInstaller
                 val parametros = PackageInstaller.SessionParams(
@@ -2365,7 +2501,7 @@ class MainActivity : Activity() {
                 null
             } catch (e: Exception) {
                 android.util.Log.e("Farol", "Atualização falhou", e)
-                e.message ?: "erro desconhecido"
+                e.message ?: getString(R.string.erro_desconhecido)
             }
             runOnUiThread {
                 baixandoAtualizacao = false
@@ -2373,10 +2509,9 @@ class MainActivity : Activity() {
                 telaAjustes()
                 mostrarAviso(
                     if (erro == null) {
-                        "Atualização baixada. Confirme a instalação " +
-                            "na janela do Android."
+                        getString(R.string.atualizacao_baixada_confirmar)
                     } else {
-                        "Não deu para baixar a atualização: $erro"
+                        getString(R.string.nao_deu_baixar_atualizacao, erro)
                     }
                 )
             }

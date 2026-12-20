@@ -7,6 +7,8 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod i18n;
+
 #[cfg(windows)]
 mod app;
 
@@ -17,5 +19,8 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    println!("O Farol de PC é um app Windows. Use o Android ou compile para Windows.");
+    println!(
+        "{}",
+        i18n::texto(i18n::idioma_sistema(), i18n::Chave::ApenasWindows)
+    );
 }

@@ -13,7 +13,9 @@ import android.widget.Toast
  */
 class InstaladorAtualizacaoReceiver : BroadcastReceiver() {
 
-    override fun onReceive(contexto: Context, intencao: Intent) {
+    override fun onReceive(contextoBruto: Context, intencao: Intent) {
+        // Aviso no idioma escolhido nos Ajustes.
+        val contexto = Idioma.aplicar(contextoBruto)
         val estado = intencao.getIntExtra(
             PackageInstaller.EXTRA_STATUS,
             PackageInstaller.STATUS_FAILURE
@@ -29,14 +31,14 @@ class InstaladorAtualizacaoReceiver : BroadcastReceiver() {
                 } else {
                     Toast.makeText(
                         contexto,
-                        "Não deu para abrir a confirmação da instalação.",
+                        contexto.getString(R.string.instalacao_confirmacao_falhou),
                         Toast.LENGTH_LONG
                     ).show()
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> Toast.makeText(
                 contexto,
-                "Farol atualizado.",
+                contexto.getString(R.string.farol_atualizado),
                 Toast.LENGTH_LONG
             ).show()
             else -> {
@@ -46,9 +48,12 @@ class InstaladorAtualizacaoReceiver : BroadcastReceiver() {
                 Toast.makeText(
                     contexto,
                     if (detalhe.isNullOrEmpty()) {
-                        "A instalação da atualização não foi concluída."
+                        contexto.getString(R.string.instalacao_nao_concluida)
                     } else {
-                        "A instalação da atualização não foi concluída: $detalhe"
+                        contexto.getString(
+                            R.string.instalacao_nao_concluida_detalhe,
+                            detalhe
+                        )
                     },
                     Toast.LENGTH_LONG
                 ).show()

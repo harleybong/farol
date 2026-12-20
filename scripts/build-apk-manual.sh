@@ -18,11 +18,15 @@ CO=$(find "$CACHE" -name "kotlinx-coroutines-core-jvm-*.jar" | head -1)
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p farol-android
 WORK=$(mktemp -d)
-mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/res"
+mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/res" "$WORK/gen"
 sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.farol">|' android/app/src/main/AndroidManifest.xml > "$WORK/AndroidManifest.xml"
 "$BT/aapt2" compile --dir android/app/src/main/res -o "$WORK/res/res.zip"
-"$BT/aapt2" link -o "$WORK/base.apk" -I "$SDK/platforms/android-34/android.jar" --manifest "$WORK/AndroidManifest.xml" --min-sdk-version 26 --target-sdk-version 34 --version-code "$CODIGO" --version-name "$VERSAO" "$WORK/res/res.zip"
-"$JDK/bin/java" -cp "$KC:$KS:$TR:$AN:$CO" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath "$SDK/platforms/android-34/android.jar:$KS" -d "$WORK/classes" android/app/src/main/java/app/farol/*.kt
+# O --java gera o R.java com as chaves dos textos dos três
+# idiomas, que o Kotlin usa via R.string. Sem isso, a build
+# manual não compila a interface traduzida.
+"$BT/aapt2" link -o "$WORK/base.apk" -I "$SDK/platforms/android-34/android.jar" --manifest "$WORK/AndroidManifest.xml" --min-sdk-version 26 --target-sdk-version 34 --version-code "$CODIGO" --version-name "$VERSAO" --java "$WORK/gen" "$WORK/res/res.zip"
+"$JDK/bin/javac" -encoding UTF-8 -cp "$SDK/platforms/android-34/android.jar" -d "$WORK/classes" "$WORK"/gen/app/farol/*.java
+"$JDK/bin/java" -cp "$KC:$KS:$TR:$AN:$CO" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath "$SDK/platforms/android-34/android.jar:$KS:$WORK/classes" -d "$WORK/classes" android/app/src/main/java/app/farol/*.kt
 (cd "$WORK/classes" && zip -qr "$WORK/classes.jar" .)
 "$JDK/bin/java" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --lib "$SDK/platforms/android-34/android.jar" --min-api 26 --output "$WORK/dex" "$WORK/classes.jar" "$KS"
 cp "$WORK/base.apk" "$WORK/unsigned.apk"
