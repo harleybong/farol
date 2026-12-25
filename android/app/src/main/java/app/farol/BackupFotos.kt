@@ -8,11 +8,14 @@ import android.content.ComponentName
 import android.content.ContentUris
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Bundle
 import android.provider.MediaStore
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -93,23 +96,51 @@ object CofreSenha {
 /**
  * Motor do backup de fotos, usado pelo botão manual e pelo
  * trabalho automático. Destino fixo /DATA/BackupFotos no
- * servidor. Os ids do MediaStore já enviados ficam nas
- * preferências, então cada rodada manda só o que falta. Limite
- * de segurança: no máximo 50 fotos por rodada, das mais recentes
- * para as mais antigas. Roda fora da tela principal; quem chama
- * fornece o comando síncrono do núcleo já conectado.
+ * servidor. Limite de segurança: no máximo 50 fotos por rodada,
+ * das mais recentes para as mais antigas, como antes.
+ *
+ * Eficiência, sem mudar o comportamento visível:
+ * marca d'água persistida (data e id da foto mais nova já
+ * sincronizada) faz a consulta ao MediaStore pedir só o que
+ * entrou depois dela, com seleção e limite no provedor, em vez
+ * de varrer a biblioteca inteira a cada rodada. Quando a rodada
+ * para no limite de 50, um cursor persistido retoma a descida
+ * de onde parou, sem revarrer as já enviadas acima dele, e a
+ * marca só avança quando a descida alcança a marca anterior.
+ * Foto que falha entra numa lista de nova tentativa com teto
+ * de tentativas, para a marca poder passar por ela sem perdê-la.
+ * As gravações nas preferências vão em lote, a cada 10 fotos e
+ * no fim, numa escrita só com todos os registros, em vez de uma
+ * escrita por foto copiando o conjunto inteiro. Poda: ao fechar
+ * uma sincronização, saem os registros de enviadas até a marca
+ * e os legados sem data, e os conjuntos têm teto de tamanho.
+ * Roda fora da tela principal; quem chama fornece o comando
+ * síncrono do núcleo já conectado.
  */
 object BackupFotos {
     const val PASTA = "/DATA/BackupFotos"
     const val LIMITE_RODADA = 50
     const val LIMITE_ENVIO = 200 * 1024 * 1024
     private const val CHAVE_FOTOS_ENVIADAS = "fotos_enviadas"
+    private const val CHAVE_NOVA_TENTATIVA = "fotos_nova_tentativa"
+    private const val CHAVE_MARCA_DATA = "backup_marca_data"
+    private const val CHAVE_MARCA_ID = "backup_marca_id"
+    private const val CHAVE_CURSOR_DATA = "backup_cursor_data"
+    private const val CHAVE_CURSOR_ID = "backup_cursor_id"
+    private const val CHAVE_TETO_DATA = "backup_teto_data"
+    private const val CHAVE_TETO_ID = "backup_teto_id"
+    private const val LIMITE_VARREDURA = 5000
+    private const val LOTE_GRAVACAO = 10
+    private const val TETO_REGISTROS = 10000
+    private const val TETO_NOVA_TENTATIVA = 500
+    private const val MAX_TENTATIVAS = 8
 
     data class Resultado(
         val enviadas: Int,
         val puladas: Int,
         val falhas: Int,
-        val ultimoErro: String
+        val ultimoErro: String,
+        val continua: Boolean = false
     ) {
         fun resumo(contexto: Context): String {
             val ctx = Idioma.aplicar(contexto)
@@ -130,14 +161,16 @@ object BackupFotos {
                     )
                 )
             }
-            if (enviadas >= LIMITE_RODADA) {
+            if (enviadas >= LIMITE_RODADA || continua) {
                 texto.append(ctx.getString(R.string.backup_resumo_limite))
             }
             return texto.toString()
         }
     }
 
-    private data class Foto(val id: Long, val nome: String)
+    private data class Foto(val id: Long, val nome: String, val data: Long)
+    private data class Marca(val data: Long, val id: Long)
+    private data class NovaTentativa(val tentativas: Int, val data: Long)
 
     fun executar(
         context: Context,
@@ -152,33 +185,249 @@ object BackupFotos {
         var puladas = 0
         var falhas = 0
         var ultimoErro = ""
+        var continua = false
+        var consultas = 0
+        var linhasVistas = 0
+        var gravacoes = 0
         try {
-            val jaEnviadas = prefs.getStringSet(CHAVE_FOTOS_ENVIADAS, emptySet())
-                ?.toMutableSet() ?: mutableSetOf()
+            // Registros de enviadas como id:data. O formato
+            // antigo era só o id, sem data, e continua lido.
+            val jaEnviadas = LinkedHashMap<Long, Long>()
+            prefs.getStringSet(CHAVE_FOTOS_ENVIADAS, emptySet())
+                ?.forEach { registro ->
+                    val id = registro.substringBefore(':').toLongOrNull()
+                    if (id != null) {
+                        jaEnviadas[id] =
+                            registro.substringAfter(':', "0").toLongOrNull() ?: 0L
+                    }
+                }
+            val novaTentativa = LinkedHashMap<Long, NovaTentativa>()
+            prefs.getStringSet(CHAVE_NOVA_TENTATIVA, emptySet())
+                ?.forEach { registro ->
+                    val partes = registro.split(':')
+                    val id = partes.getOrNull(0)?.toLongOrNull()
+                    if (id != null) {
+                        novaTentativa[id] = NovaTentativa(
+                            partes.getOrNull(1)?.toIntOrNull() ?: 1,
+                            partes.getOrNull(2)?.toLongOrNull() ?: 0L
+                        )
+                    }
+                }
+            var marca = Marca(
+                prefs.getLong(CHAVE_MARCA_DATA, 0L),
+                prefs.getLong(CHAVE_MARCA_ID, 0L)
+            )
+            fun marcaGuardada(chaveData: String, chaveId: String): Marca? {
+                val data = prefs.getLong(chaveData, 0L)
+                val id = prefs.getLong(chaveId, 0L)
+                return if (data == 0L && id == 0L) null else Marca(data, id)
+            }
+            var cursor = marcaGuardada(CHAVE_CURSOR_DATA, CHAVE_CURSOR_ID)
+            var teto = marcaGuardada(CHAVE_TETO_DATA, CHAVE_TETO_ID)
+            if (cursor == null) teto = null
+
+            // Uma escrita só com todos os registros, em lote.
+            fun persistir() {
+                gravacoes++
+                prefs.edit()
+                    .putStringSet(
+                        CHAVE_FOTOS_ENVIADAS,
+                        jaEnviadas.entries.mapTo(HashSet()) {
+                            "${it.key}:${it.value}"
+                        }
+                    )
+                    .putStringSet(
+                        CHAVE_NOVA_TENTATIVA,
+                        novaTentativa.entries.mapTo(HashSet()) {
+                            "${it.key}:${it.value.tentativas}:${it.value.data}"
+                        }
+                    )
+                    .putLong(CHAVE_MARCA_DATA, marca.data)
+                    .putLong(CHAVE_MARCA_ID, marca.id)
+                    .putLong(CHAVE_CURSOR_DATA, cursor?.data ?: 0L)
+                    .putLong(CHAVE_CURSOR_ID, cursor?.id ?: 0L)
+                    .putLong(CHAVE_TETO_DATA, teto?.data ?: 0L)
+                    .putLong(CHAVE_TETO_ID, teto?.id ?: 0L)
+                    .apply()
+            }
+
             val pendentes = mutableListOf<Foto>()
             val colunas = arrayOf(
                 MediaStore.Images.Media._ID,
-                MediaStore.Images.Media.DISPLAY_NAME
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.DATE_ADDED
             )
-            ctx.contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                colunas, null, null,
-                MediaStore.Images.Media.DATE_ADDED + " DESC"
-            )?.use { cursor ->
-                val colId = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                val colNome = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
-                while (cursor.moveToNext() && pendentes.size < LIMITE_RODADA) {
-                    val id = cursor.getLong(colId)
-                    if (id.toString() in jaEnviadas) {
-                        puladas++
-                        continue
-                    }
-                    val nome = if (colNome >= 0) cursor.getString(colNome) else null
-                    pendentes.add(
-                        Foto(id, nome ?: ctx.getString(R.string.foto_nome_padrao, id))
+            // Primeiro as que falharam antes, dentro do limite
+            // da rodada. Id que sumiu do aparelho sai da lista.
+            if (novaTentativa.isNotEmpty()) {
+                val ids = novaTentativa.keys.take(LIMITE_RODADA)
+                consultas++
+                val achados = HashSet<Long>()
+                ctx.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    colunas,
+                    "${MediaStore.Images.Media._ID} IN " +
+                        ids.joinToString(",", "(", ")") { "?" },
+                    ids.map { it.toString() }.toTypedArray(),
+                    null
+                )?.use { resultado ->
+                    val colId = resultado.getColumnIndexOrThrow(
+                        MediaStore.Images.Media._ID
                     )
+                    val colNome = resultado.getColumnIndex(
+                        MediaStore.Images.Media.DISPLAY_NAME
+                    )
+                    val colData = resultado.getColumnIndex(
+                        MediaStore.Images.Media.DATE_ADDED
+                    )
+                    while (resultado.moveToNext()) {
+                        linhasVistas++
+                        val id = resultado.getLong(colId)
+                        achados.add(id)
+                        val nome = if (colNome >= 0) {
+                            resultado.getString(colNome)
+                        } else {
+                            null
+                        }
+                        pendentes.add(
+                            Foto(
+                                id,
+                                nome ?: ctx.getString(
+                                    R.string.foto_nome_padrao, id
+                                ),
+                                if (colData >= 0) resultado.getLong(colData)
+                                else 0L
+                            )
+                        )
+                    }
+                }
+                ids.forEach { id ->
+                    if (id !in achados) novaTentativa.remove(id)
                 }
             }
+            // Descida da marca para cima, retomando do cursor
+            // quando a rodada anterior parou no limite.
+            if (pendentes.size < LIMITE_RODADA) {
+                val data = MediaStore.Images.Media.DATE_ADDED
+                val idColuna = MediaStore.Images.Media._ID
+                var selecao = "($data > ? OR ($data = ? AND $idColuna > ?))"
+                val argumentos = mutableListOf(
+                    marca.data.toString(),
+                    marca.data.toString(),
+                    marca.id.toString()
+                )
+                cursor?.let {
+                    selecao += " AND ($data < ? OR ($data = ? AND $idColuna < ?))"
+                    argumentos.add(it.data.toString())
+                    argumentos.add(it.data.toString())
+                    argumentos.add(it.id.toString())
+                }
+                consultas++
+                var ultimoExaminado: Marca? = null
+                var esgotou = false
+                var linhasConsulta = 0
+                ctx.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    colunas,
+                    Bundle().apply {
+                        putString(
+                            android.content.ContentResolver
+                                .QUERY_ARG_SQL_SELECTION,
+                            selecao
+                        )
+                        putStringArray(
+                            android.content.ContentResolver
+                                .QUERY_ARG_SQL_SELECTION_ARGS,
+                            argumentos.toTypedArray()
+                        )
+                        putStringArray(
+                            android.content.ContentResolver
+                                .QUERY_ARG_SORT_COLUMNS,
+                            arrayOf(data, idColuna)
+                        )
+                        putInt(
+                            android.content.ContentResolver
+                                .QUERY_ARG_SORT_DIRECTION,
+                            android.content.ContentResolver
+                                .QUERY_SORT_DIRECTION_DESCENDING
+                        )
+                        putInt(
+                            android.content.ContentResolver.QUERY_ARG_LIMIT,
+                            LIMITE_VARREDURA
+                        )
+                    },
+                    null
+                )?.use { resultado ->
+                    val colId = resultado.getColumnIndexOrThrow(idColuna)
+                    val colNome = resultado.getColumnIndex(
+                        MediaStore.Images.Media.DISPLAY_NAME
+                    )
+                    val colData = resultado.getColumnIndex(data)
+                    while (true) {
+                        if (!resultado.moveToNext()) {
+                            esgotou = true
+                            break
+                        }
+                        linhasConsulta++
+                        linhasVistas++
+                        val id = resultado.getLong(colId)
+                        val dataFoto =
+                            if (colData >= 0) resultado.getLong(colData) else 0L
+                        ultimoExaminado = Marca(dataFoto, id)
+                        if (teto == null) teto = ultimoExaminado
+                        val dataEnviada = jaEnviadas[id]
+                        if (dataEnviada != null) {
+                            if (dataEnviada == 0L) jaEnviadas[id] = dataFoto
+                            puladas++
+                            continue
+                        }
+                        if (id in novaTentativa) {
+                            puladas++
+                            continue
+                        }
+                        val nome = if (colNome >= 0) {
+                            resultado.getString(colNome)
+                        } else {
+                            null
+                        }
+                        pendentes.add(
+                            Foto(
+                                id,
+                                nome ?: ctx.getString(
+                                    R.string.foto_nome_padrao, id
+                                ),
+                                dataFoto
+                            )
+                        )
+                        if (pendentes.size >= LIMITE_RODADA) break
+                    }
+                }
+                if (esgotou && linhasConsulta < LIMITE_VARREDURA) {
+                    // Descida completa: a marca avança até o teto
+                    // da sessão e os registros até ela são podados.
+                    teto?.let { marca = it }
+                    cursor = null
+                    teto = null
+                    val poda = jaEnviadas.entries.iterator()
+                    while (poda.hasNext()) {
+                        val registro = poda.next()
+                        if (registro.value == 0L ||
+                            registro.value < marca.data ||
+                            (registro.value == marca.data &&
+                                registro.key <= marca.id)
+                        ) {
+                            poda.remove()
+                        }
+                    }
+                } else if (ultimoExaminado != null) {
+                    cursor = ultimoExaminado
+                    continua = true
+                }
+            } else {
+                continua = true
+            }
+
+            var desdeGravacao = 0
             pendentes.forEachIndexed { indice, foto ->
                 aoProgresso(
                     ctx.getString(
@@ -192,31 +441,86 @@ object BackupFotos {
                     val uri = ContentUris.withAppendedId(
                         MediaStore.Images.Media.EXTERNAL_CONTENT_URI, foto.id
                     )
-                    val bytes = ctx.contentResolver.openInputStream(uri)?.use {
-                        it.readBytes()
-                    } ?: throw IllegalStateException(ctx.getString(R.string.nao_deu_ler_foto))
-                    if (bytes.size > LIMITE_ENVIO) {
-                        throw IllegalStateException(ctx.getString(R.string.foto_grande_demais))
-                    }
+                    // Leitura com teto: foto gigante não é lida
+                    // inteira para a memória antes da recusa.
+                    val bytes = ctx.contentResolver.openInputStream(uri)
+                        ?.use { entrada ->
+                            val saida = ByteArrayOutputStream()
+                            val bloco = ByteArray(64 * 1024)
+                            var total = 0
+                            while (true) {
+                                val lidos = entrada.read(bloco)
+                                if (lidos < 0) break
+                                total += lidos
+                                if (total > LIMITE_ENVIO) {
+                                    throw IllegalStateException(
+                                        ctx.getString(
+                                            R.string.foto_grande_demais
+                                        )
+                                    )
+                                }
+                                saida.write(bloco, 0, lidos)
+                            }
+                            saida.toByteArray()
+                        }
+                        ?: throw IllegalStateException(
+                            ctx.getString(R.string.nao_deu_ler_foto)
+                        )
                     comandoSync(
                         JSONObject().put("cmd", "upload")
                             .put("dir", PASTA)
                             .put("filename", foto.nome)
                             .put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
                     )
-                    jaEnviadas.add(foto.id.toString())
-                    prefs.edit().putStringSet(CHAVE_FOTOS_ENVIADAS, jaEnviadas).apply()
+                    jaEnviadas[foto.id] = foto.data
+                    novaTentativa.remove(foto.id)
                     enviadas++
                 } catch (e: Exception) {
                     falhas++
                     ultimoErro = e.message ?: ctx.getString(R.string.erro_desconhecido)
+                    val tentativas =
+                        (novaTentativa[foto.id]?.tentativas ?: 0) + 1
+                    if (tentativas >= MAX_TENTATIVAS) {
+                        // Poda da foto que nunca vai: sai da
+                        // lista em vez de travar as próximas.
+                        novaTentativa.remove(foto.id)
+                    } else {
+                        novaTentativa[foto.id] =
+                            NovaTentativa(tentativas, foto.data)
+                    }
+                }
+                desdeGravacao++
+                if (desdeGravacao >= LOTE_GRAVACAO) {
+                    persistir()
+                    desdeGravacao = 0
                 }
             }
+            // Tetos de tamanho dos registros, poda dos mais
+            // antigos, antes da gravação final do lote.
+            if (jaEnviadas.size > TETO_REGISTROS) {
+                val excedente = jaEnviadas.size - TETO_REGISTROS
+                jaEnviadas.entries
+                    .sortedBy { it.value }
+                    .take(excedente)
+                    .forEach { jaEnviadas.remove(it.key) }
+            }
+            while (novaTentativa.size > TETO_NOVA_TENTATIVA) {
+                novaTentativa.remove(novaTentativa.keys.first())
+            }
+            persistir()
         } catch (e: Exception) {
             falhas++
             ultimoErro = e.message ?: ctx.getString(R.string.erro_desconhecido)
         }
-        return Resultado(enviadas, puladas, falhas, ultimoErro)
+        // Medição da rodada para conferir no aparelho: consultas
+        // ao MediaStore, linhas vistas e gravações em lote.
+        Log.i(
+            "FarolBackup",
+            "consultas=$consultas linhas=$linhasVistas " +
+                "gravacoes=$gravacoes enviadas=$enviadas " +
+                "puladas=$puladas falhas=$falhas continua=$continua"
+        )
+        return Resultado(enviadas, puladas, falhas, ultimoErro, continua)
     }
 }
 

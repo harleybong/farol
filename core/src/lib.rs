@@ -17,8 +17,9 @@
 //! Nada disso foi testado ainda contra um servidor real nesta
 //! versão 0.1; o modo de exemplo cobre a interface sem servidor.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -158,11 +159,21 @@ pub fn demo_files(path: &str) -> Vec<FileInfo> {
     .collect()
 }
 
+/// Rotas lembradas do painel: uso e hardware que responderam.
+type RotasPainel = Arc<Mutex<Option<(Vec<&'static str>, Vec<&'static str>)>>>;
+
 #[derive(Clone)]
 pub struct Client {
     base: String,
     token: String,
     agent: ureq::Agent,
+    // Rotas que responderam no painel e em arquivos. O formato
+    // muda entre versões do ZimaOS, então a primeira chamada
+    // prova as candidatas em paralelo e as seguintes vão só
+    // nas que funcionaram, sem repetir rota morta a cada
+    // atualização. Compartilhado entre clones da sessão.
+    rotas_painel: RotasPainel,
+    rota_arquivos: Arc<Mutex<Option<&'static str>>>,
 }
 
 fn agent() -> ureq::Agent {
@@ -213,6 +224,8 @@ impl Client {
             base: base.to_string(),
             token,
             agent,
+            rotas_painel: Arc::new(Mutex::new(None)),
+            rota_arquivos: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -262,27 +275,56 @@ impl Client {
         // Fontes separadas por assunto: uso (CPU, memória, rede) de um lado,
         // armazenamento e hardware do outro. Misturar tudo fazia o objeto de
         // memória, que também tem total e livre, virar disco no painel.
-        let mut uso = Vec::new();
-        for rota in [
+        // As candidatas vão em paralelo e as que responderam ficam
+        // lembradas: nas atualizações seguintes só elas são pedidas,
+        // em vez de sete pedidos em série com rota morta no meio.
+        const USO: [&str; 5] = [
             "/v1/sys/utilization",
             "/v1/sys/hardware/usage",
             "/v1/sys/cpu",
             "/v1/sys/mem",
             "/v1/sys/net",
-        ] {
-            if let Ok(valor) = self.get_json(rota) {
-                uso.push(valor);
-            }
+        ];
+        const HARDWARE: [&str; 2] = ["/v1/storage?system=true", "/v1/sys/hardware/info"];
+        let lembradas = self.rotas_painel.lock().ok().and_then(|r| r.clone());
+        let (rotas_uso, rotas_hardware): (Vec<&'static str>, Vec<&'static str>) = match &lembradas {
+            Some((u, h)) if !u.is_empty() || !h.is_empty() => (u.clone(), h.clone()),
+            _ => (USO.to_vec(), HARDWARE.to_vec()),
+        };
+        let buscar = |rotas: &[&'static str]| -> Vec<(&'static str, Value)> {
+            std::thread::scope(|escopo| {
+                let tarefas: Vec<_> = rotas
+                    .iter()
+                    .map(|rota| {
+                        let cliente = self.clone();
+                        escopo.spawn(move || cliente.get_json(rota).ok().map(|v| (*rota, v)))
+                    })
+                    .collect();
+                tarefas
+                    .into_iter()
+                    .filter_map(|t| t.join().ok().flatten())
+                    .collect()
+            })
+        };
+        let mut uso_ok = buscar(&rotas_uso);
+        let mut hardware_ok = buscar(&rotas_hardware);
+        if uso_ok.is_empty() && hardware_ok.is_empty() && lembradas.is_some() {
+            // Servidor mudou de versão e as rotas lembradas
+            // morreram: prova as candidatas de novo uma vez.
+            uso_ok = buscar(&USO);
+            hardware_ok = buscar(&HARDWARE);
         }
-        let mut hardware = Vec::new();
-        for rota in ["/v1/storage?system=true", "/v1/sys/hardware/info"] {
-            if let Ok(valor) = self.get_json(rota) {
-                hardware.push(valor);
-            }
-        }
-        if uso.is_empty() && hardware.is_empty() {
+        if uso_ok.is_empty() && hardware_ok.is_empty() {
             return Err("O servidor não devolveu os dados do painel.".into());
         }
+        if let Ok(mut slot) = self.rotas_painel.lock() {
+            *slot = Some((
+                uso_ok.iter().map(|(r, _)| *r).collect(),
+                hardware_ok.iter().map(|(r, _)| *r).collect(),
+            ));
+        }
+        let uso: Vec<Value> = uso_ok.into_iter().map(|(_, v)| v).collect();
+        let hardware: Vec<Value> = hardware_ok.into_iter().map(|(_, v)| v).collect();
         Ok(parse_dashboard(&Value::Array(uso), &Value::Array(hardware)))
     }
 
@@ -408,11 +450,24 @@ impl Client {
     pub fn files(&self, path: &str) -> Result<Vec<FileInfo>, String> {
         let path = if path.is_empty() { "/DATA" } else { path };
         let mut ultimo_erro = String::new();
+        let lembrada = self.rota_arquivos.lock().ok().and_then(|r| *r);
+        let mut candidatas: Vec<&'static str> = Vec::with_capacity(3);
+        if let Some(rota) = lembrada {
+            candidatas.push(rota);
+        }
         for rota in ["/v2_1/files/file", "/v3/file", "/v1/file"] {
+            if Some(rota) != lembrada {
+                candidatas.push(rota);
+            }
+        }
+        for rota in candidatas {
             match self.get_json(&format!("{rota}?path={}", url_escape(path))) {
                 Ok(value) => {
                     let arquivos = parse_files(&value, path);
                     if !arquivos.is_empty() {
+                        if let Ok(mut slot) = self.rota_arquivos.lock() {
+                            *slot = Some(rota);
+                        }
                         return Ok(arquivos);
                     }
                 }
@@ -479,13 +534,18 @@ impl Client {
 }
 
 fn url_escape(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                const HEX: &[u8] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 15) as usize] as char);
+            }
         }
     }
     out
@@ -547,8 +607,9 @@ fn find_string(value: &Value, keys: &[&str]) -> Option<String> {
 fn nome_de_interface(nome: &str) -> bool {
     // Placa de rede não é nome de servidor: eth0, wlan0, enp3s0,
     // wlp2s0, lo, docker0, veth, br, tailscale0 e similares.
-    let n = nome.trim().to_ascii_lowercase();
-    if n == "lo" {
+    // Comparação sem alocar cópia em minúsculas.
+    let n = nome.trim();
+    if n.eq_ignore_ascii_case("lo") {
         return true;
     }
     for prefixo in [
@@ -567,12 +628,11 @@ fn nome_de_interface(nome: &str) -> bool {
         "tun",
         "tap",
     ] {
-        if let Some(resto) = n.strip_prefix(prefixo) {
-            if resto.chars().next().is_some_and(|c| c.is_ascii_digit())
-                || resto.starts_with(|c: char| c.is_ascii_digit())
-            {
-                return true;
-            }
+        if n.len() > prefixo.len()
+            && n[..prefixo.len()].eq_ignore_ascii_case(prefixo)
+            && n[prefixo.len()..].starts_with(|c: char| c.is_ascii_digit())
+        {
+            return true;
         }
     }
     false
@@ -628,11 +688,84 @@ fn find_server_name(value: &Value) -> Option<String> {
     procurar(value)
 }
 
+/// Primeira ocorrência numérica de cada chave pedida, numa
+/// varredura só da árvore. Antes cada campo varria a resposta
+/// inteira de novo por chave candidata, dezenas de varreduras
+/// por atualização do painel. A ordem de preferência entre
+/// chaves continua sendo a da lista de cada campo.
+fn primeiros_numeros<'a>(value: &'a Value, chaves: &[&'a str]) -> HashMap<&'a str, f64> {
+    fn andar<'a>(value: &'a Value, chaves: &[&'a str], achados: &mut HashMap<&'a str, f64>) {
+        if achados.len() == chaves.len() {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                for chave in chaves {
+                    if !achados.contains_key(chave) {
+                        if let Some(n) = map.get(*chave).and_then(as_f64) {
+                            achados.insert(chave, n);
+                        }
+                    }
+                }
+                for v in map.values() {
+                    andar(v, chaves, achados);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    andar(v, chaves, achados);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut achados = HashMap::new();
+    andar(value, chaves, &mut achados);
+    achados
+}
+
+fn numero_de(achados: &HashMap<&str, f64>, chaves: &[&str]) -> Option<f64> {
+    chaves.iter().find_map(|c| achados.get(c).copied())
+}
+
 pub fn parse_dashboard(util: &Value, hardware: &Value) -> Dashboard {
+    let numeros_util = primeiros_numeros(
+        util,
+        &[
+            "cpu_percent",
+            "percent",
+            "cpu",
+            "usage",
+            "usedPercent",
+            "cpu_usage",
+            "mem_used",
+            "used_memory",
+            "memory_used",
+            "used",
+            "mem_total",
+            "total_memory",
+            "memory_total",
+            "total",
+            "cpu_temp",
+            "temperature",
+            "temp",
+            "net_down",
+            "download",
+            "rx_speed",
+            "recvSpeed",
+            "bytes_recv_speed",
+            "net_up",
+            "upload",
+            "tx_speed",
+            "sentSpeed",
+            "bytes_sent_speed",
+        ],
+    );
+    let numeros_hardware = primeiros_numeros(hardware, &["cpu_temp", "temperature", "temp"]);
     let mut dash = Dashboard {
         server_name: find_server_name(hardware).or_else(|| find_server_name(util)),
-        cpu_percent: find_number(
-            util,
+        cpu_percent: numero_de(
+            &numeros_util,
             &[
                 "cpu_percent",
                 "percent",
@@ -642,17 +775,20 @@ pub fn parse_dashboard(util: &Value, hardware: &Value) -> Dashboard {
                 "cpu_usage",
             ],
         ),
-        mem_used_bytes: find_number(util, &["mem_used", "used_memory", "memory_used", "used"])
-            .map(|n| n as u64),
-        mem_total_bytes: find_number(
-            util,
+        mem_used_bytes: numero_de(
+            &numeros_util,
+            &["mem_used", "used_memory", "memory_used", "used"],
+        )
+        .map(|n| n as u64),
+        mem_total_bytes: numero_de(
+            &numeros_util,
             &["mem_total", "total_memory", "memory_total", "total"],
         )
         .map(|n| n as u64),
-        temp_celsius: find_number(util, &["cpu_temp", "temperature", "temp"])
-            .or_else(|| find_number(hardware, &["cpu_temp", "temperature", "temp"])),
-        net_down_bps: find_number(
-            util,
+        temp_celsius: numero_de(&numeros_util, &["cpu_temp", "temperature", "temp"])
+            .or_else(|| numero_de(&numeros_hardware, &["cpu_temp", "temperature", "temp"])),
+        net_down_bps: numero_de(
+            &numeros_util,
             &[
                 "net_down",
                 "download",
@@ -661,8 +797,8 @@ pub fn parse_dashboard(util: &Value, hardware: &Value) -> Dashboard {
                 "bytes_recv_speed",
             ],
         ),
-        net_up_bps: find_number(
-            util,
+        net_up_bps: numero_de(
+            &numeros_util,
             &[
                 "net_up",
                 "upload",
@@ -826,6 +962,12 @@ pub fn parse_apps(value: &Value, base: &str) -> Vec<AppInfo> {
             _ => Vec::new(),
         },
     };
+    let host = base
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split(':')
+        .next()
+        .unwrap_or("");
     let mut apps: Vec<AppInfo> = items
         .into_iter()
         .filter_map(|item| {
@@ -840,12 +982,6 @@ pub fn parse_apps(value: &Value, base: &str) -> Vec<AppInfo> {
                 find_string(item, &["status", "state"]).unwrap_or_else(|| "unknown".into());
             let running = status.contains("running");
             let port = find_number(item, &["port_map", "port", "web_port"]);
-            let host = base
-                .trim_start_matches("http://")
-                .trim_start_matches("https://")
-                .split(':')
-                .next()
-                .unwrap_or("");
             let web_url = port.map(|p| format!("http://{host}:{}", p as u64));
             let icon_url = find_string(item, &["icon", "icon_url", "logo"]).map(|icone| {
                 if icone.starts_with("http") {
@@ -868,7 +1004,7 @@ pub fn parse_apps(value: &Value, base: &str) -> Vec<AppInfo> {
             })
         })
         .collect();
-    apps.sort_by_key(|a| a.title.to_lowercase());
+    apps.sort_by_cached_key(|a| a.title.to_lowercase());
     apps
 }
 
@@ -919,11 +1055,7 @@ pub fn parse_files(value: &Value, dir: &str) -> Vec<FileInfo> {
             })
         })
         .collect();
-    files.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    files.sort_by_cached_key(|f| (!f.is_dir, f.name.to_lowercase()));
     files
 }
 
@@ -957,23 +1089,25 @@ pub fn valid_drive_letter(letter: &str) -> Option<String> {
 /// Compara versões no formato x.y.z. Devolve verdadeiro se a
 /// candidata for mais nova que a atual.
 pub fn version_is_newer(current: &str, candidate: &str) -> bool {
-    fn parts(v: &str) -> Vec<u64> {
+    fn partes(v: &str) -> impl Iterator<Item = u64> + '_ {
         v.trim()
             .trim_start_matches('v')
             .split(['.', '-'])
             .map(|p| p.parse().unwrap_or(0))
-            .collect()
     }
-    let a = parts(current);
-    let b = parts(candidate);
-    for i in 0..a.len().max(b.len()) {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        if y != x {
-            return y > x;
+    let mut a = partes(current);
+    let mut b = partes(candidate);
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return false,
+            (x, y) => {
+                let (x, y) = (x.unwrap_or(0), y.unwrap_or(0));
+                if y != x {
+                    return y > x;
+                }
+            }
         }
     }
-    false
 }
 
 /// Procura atualização nas releases do GitHub do Farol.
@@ -1046,29 +1180,43 @@ pub fn discover(base_hint: &str) -> Vec<String> {
         return Vec::new();
     }
     let prefixo = partes[..3].join(".");
+    // 28 trabalhadores com um agente só compartilhado, em vez
+    // de 254 fios e 254 agentes de uma vez. Cada trabalhador
+    // pega o próximo endereço de um contador atômico, então
+    // endereço lento não segura um lote inteiro.
+    let agente = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(350))
+        .timeout_read(Duration::from_millis(600))
+        .build();
+    let proximo = std::sync::atomic::AtomicU16::new(1);
     let (tx, rx) = std::sync::mpsc::channel();
-    for ultimo in 1..=254u8 {
-        let tx = tx.clone();
-        let endereco = format!("{prefixo}.{ultimo}");
-        std::thread::spawn(move || {
-            let agente = ureq::AgentBuilder::new()
-                .timeout_connect(std::time::Duration::from_millis(350))
-                .timeout_read(std::time::Duration::from_millis(600))
-                .build();
-            if let Ok(resp) = agente
-                .get(&format!("http://{endereco}/v1/users/status"))
-                .call()
-            {
-                if resp.status() == 200 {
-                    let _ = tx.send(endereco);
+    std::thread::scope(|escopo| {
+        for _ in 0..28 {
+            let tx = tx.clone();
+            let agente = agente.clone();
+            let prefixo = &prefixo;
+            let proximo = &proximo;
+            escopo.spawn(move || loop {
+                let ultimo = proximo.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if ultimo > 254 {
+                    break;
                 }
-            }
-        });
-    }
+                let endereco = format!("{prefixo}.{ultimo}");
+                if let Ok(resp) = agente
+                    .get(&format!("http://{endereco}/v1/users/status"))
+                    .call()
+                {
+                    if resp.status() == 200 {
+                        let _ = tx.send((ultimo, endereco));
+                    }
+                }
+            });
+        }
+    });
     drop(tx);
-    let mut achados: Vec<String> = rx.into_iter().collect();
-    achados.sort();
-    achados
+    let mut achados: Vec<(u16, String)> = rx.into_iter().collect();
+    achados.sort_by_key(|(ultimo, _)| *ultimo);
+    achados.into_iter().map(|(_, endereco)| endereco).collect()
 }
 
 /// Sessão com estado, compartilhada pelas interfaces. Comandos e
@@ -1292,7 +1440,7 @@ fn to_json<T: Serialize>(value: &T) -> Result<Value, String> {
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],
@@ -1317,29 +1465,44 @@ pub fn base64_encode(data: &[u8]) -> String {
 }
 
 pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
-    let mut vals: Vec<u32> = Vec::new();
+    // Tabela de valor por byte, sem procurar na lista a cada
+    // caractere nem guardar vetor intermediário de valores.
+    const TABELA: [i16; 256] = {
+        let mut tabela = [-1i16; 256];
+        let mut i = 0;
+        while i < 64 {
+            tabela[BASE64[i] as usize] = i as i16;
+            i += 1;
+        }
+        tabela
+    };
+    let mut out = Vec::with_capacity(text.len() / 4 * 3 + 3);
+    let mut grupo = [0u32; 4];
+    let mut no_grupo = 0usize;
     for c in text.bytes() {
         if c == b'=' || c.is_ascii_whitespace() {
             continue;
         }
-        let v = BASE64
-            .iter()
-            .position(|&x| x == c)
-            .ok_or("Arquivo codificado inválido.")? as u32;
-        vals.push(v);
+        let v = TABELA[c as usize];
+        if v < 0 {
+            return Err("Arquivo codificado inválido.".into());
+        }
+        grupo[no_grupo] = v as u32;
+        no_grupo += 1;
+        if no_grupo == 4 {
+            let n = (grupo[0] << 18) | (grupo[1] << 12) | (grupo[2] << 6) | grupo[3];
+            out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8]);
+            no_grupo = 0;
+        }
     }
-    let mut out = Vec::new();
-    for chunk in vals.chunks(4) {
+    if no_grupo > 1 {
         let mut n: u32 = 0;
-        for i in 0..4 {
-            n = (n << 6) | chunk.get(i).copied().unwrap_or(0);
+        for (i, valor) in grupo.iter().enumerate() {
+            n = (n << 6) | if i < no_grupo { *valor } else { 0 };
         }
         out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
+        if no_grupo > 2 {
             out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
         }
     }
     Ok(out)

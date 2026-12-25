@@ -13,7 +13,6 @@ raw-window-handle = "0.6"
 # manifesto e o link MSVC quebra com CVT1100 duplicado. O manifesto
 # único é o nosso, em manifest.xml pelo build.rs, nos dois alvos.
 gpui = { version = "0.2", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 tray-icon = "0.21"
 rfd = "0.15"

@@ -8,13 +8,18 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.net.Uri
@@ -24,8 +29,10 @@ import android.os.CancellationSignal
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.util.Base64
 import android.view.Gravity
+import android.view.ViewGroup
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowInsets
@@ -50,22 +57,25 @@ import java.util.concurrent.Executors
 
 /**
  * Interface Android do Farol, em Kotlin com vistas do sistema, sem
- * dependências de interface. O visual segue a prévia aprovada:
- * fundo claro suave, cartões brancos arredondados, destaque azul
- * esverdeado, medidores em grade, apps em cartões com ponto de
- * estado e interruptor, arquivos com ícone colorido e barra
- * inferior com destaque no item ativo. Toda a conversa com o
- * servidor passa pelo núcleo Rust.
+ * dependências de interface. Dois modos de aparência com a mesma
+ * estrutura, escolha nos Ajustes guardada e aplicada na hora:
+ * sólido azul noite com brilho âmbar e liquid glass com fundo
+ * desfocado simulado em gradientes translúcidos âmbar e azul,
+ * cartões de vidro com borda luminosa e brilho superior. Painel
+ * com anel central de armazenamento, três cartões curtos e os
+ * apps rodando em cápsulas. Barra inteligente por contexto,
+ * flutuante no celular e trilho lateral a partir de 600dp.
+ * Toda a conversa com o servidor passa pelo núcleo Rust.
  *
  * Endereços e usuário ficam em SharedPreferences. A senha, quando o
  * usuário pede para lembrar, fica cifrada com chave AES-GCM do
- * Android Keystore, que nunca sai do aparelho. Tema escuro e
- * desbloqueio por digital são opcionais e ficam guardados também.
+ * Android Keystore, que nunca sai do aparelho. Aparência e
+ * desbloqueio por digital ficam guardados também.
  */
 class MainActivity : Activity() {
 
     private val executor = Executors.newSingleThreadExecutor()
-    private val executorIcones = Executors.newCachedThreadPool()
+    private val executorIcones = Executors.newFixedThreadPool(3)
     private val cacheIcones = mutableMapOf<String, Bitmap>()
     private val iconesAguardando = mutableMapOf<String, MutableList<(Bitmap) -> Unit>>()
     private var sessionId: Long = 0
@@ -111,34 +121,46 @@ class MainActivity : Activity() {
     private var atualizacaoUrl = ""
     private var baixandoAtualizacao = false
 
+    private var bloqueado = false
+    private var ultimosItensBarra: List<String> = emptyList()
     private lateinit var prefs: SharedPreferences
     private lateinit var raiz: LinearLayout
+    private lateinit var palco: FrameLayout
+    private lateinit var rolagem: ScrollView
     private lateinit var cabecalho: LinearLayout
     private lateinit var tituloCabecalho: TextView
     private lateinit var subtituloCabecalho: TextView
     private lateinit var conteudo: LinearLayout
     private lateinit var barra: LinearLayout
+    private lateinit var caixaAviso: LinearLayout
     private lateinit var aviso: TextView
     private lateinit var botaoTema: Button
     private lateinit var progresso: ProgressBar
 
-    // Paleta da prévia.
-    private val temaEscuro: Boolean
-        get() = prefs.getBoolean(CHAVE_TEMA, false)
-    private val corFundo: Int
-        get() = if (temaEscuro) Color.rgb(12, 20, 27) else Color.rgb(238, 242, 245)
-    private val corCartao: Int
-        get() = if (temaEscuro) Color.rgb(22, 34, 44) else Color.WHITE
-    private val corTexto: Int
-        get() = if (temaEscuro) Color.rgb(238, 246, 250) else Color.rgb(20, 33, 43)
-    private val corSuave: Int
-        get() = if (temaEscuro) Color.rgb(163, 183, 197) else Color.rgb(95, 116, 130)
+    // Aparência: sólido azul noite ou liquid glass, mesma
+    // estrutura e mesmos textos legíveis nos dois modos. A
+    // escolha mora nas preferências e vale na hora.
+    private val modoVidro: Boolean
+        get() = prefs.getString(CHAVE_APARENCIA, MODO_SOLIDO) == MODO_VIDRO
+    private val tablet: Boolean
+        get() = resources.configuration.screenWidthDp >= 600
+    private val corTexto: Int = Color.rgb(240, 247, 252)
+    private val corSuave: Int = Color.rgb(172, 195, 213)
     private val corBorda: Int
-        get() = if (temaEscuro) Color.rgb(42, 61, 75) else Color.rgb(219, 228, 234)
+        get() = if (modoVidro) {
+            Color.argb(150, 210, 235, 255)
+        } else {
+            Color.rgb(38, 66, 92)
+        }
     private val corCampo: Int
-        get() = if (temaEscuro) Color.rgb(28, 43, 55) else Color.rgb(244, 248, 250)
-    private val corDestaque: Int = Color.rgb(11, 126, 164)
-    private val corVerde: Int = Color.rgb(10, 160, 110)
+        get() = if (modoVidro) {
+            Color.argb(64, 160, 200, 240)
+        } else {
+            Color.rgb(11, 27, 45)
+        }
+    private val corDestaque: Int = Color.rgb(240, 165, 40)
+    private val corSobreDestaque: Int = Color.rgb(24, 18, 4)
+    private val corVerde: Int = Color.rgb(52, 199, 123)
 
     override fun attachBaseContext(base: Context) {
         // Idioma fixado nos Ajustes vale desde a abertura. No
@@ -185,14 +207,38 @@ class MainActivity : Activity() {
             }
         }
         cabecalho = montarCabecalho()
+        // Aviso sobreposto com X visível para fechar, sem
+        // depender de tocar em outra tela.
         aviso = TextView(this).apply {
             textSize = 13f
-            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setTextColor(corTexto)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        caixaAviso = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(8), dp(8), dp(8))
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
                 setMargins(dp(16), dp(4), dp(16), dp(8))
             }
         }
+        caixaAviso.addView(aviso)
+        caixaAviso.addView(Button(this).apply {
+            text = "×"
+            textSize = 18f
+            isAllCaps = false
+            typeface = Typeface.DEFAULT_BOLD
+            contentDescription = getString(R.string.fechar)
+            setTextColor(corTexto)
+            background = fundoArredondado(Color.TRANSPARENT, 999)
+            stateListAnimator = null
+            minWidth = dp(44)
+            minHeight = dp(44)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(-2, -2)
+            setOnClickListener { mostrarAviso("") }
+        })
         progresso = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             visibility = View.GONE
             isIndeterminate = true
@@ -201,29 +247,25 @@ class MainActivity : Activity() {
                 setMargins(dp(16), 0, dp(16), dp(6))
             }
         }
-        val rolagem = ScrollView(this)
+        rolagem = ScrollView(this)
         conteudo = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            // Espaço no fim para a barra flutuante não cobrir nada.
-            setPadding(dp(16), dp(8), dp(16), dp(108))
+            // Entrada suave de cada cartão novo, inclusive os
+            // que chegam depois da resposta do servidor.
+            layoutTransition = android.animation.LayoutTransition().apply {
+                setDuration(220)
+                enableTransitionType(
+                    android.animation.LayoutTransition.APPEARING
+                )
+            }
         }
         rolagem.addView(conteudo)
         barra = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            visibility = View.GONE
             setPadding(dp(6), dp(6), dp(6), dp(6))
             elevation = dp(10).toFloat()
-            layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-                setMargins(dp(16), 0, dp(16), dp(14))
-            }
         }
-        val palco = FrameLayout(this)
-        palco.addView(rolagem, FrameLayout.LayoutParams(-1, -1))
-        palco.addView(barra)
-        raiz.addView(cabecalho)
-        raiz.addView(aviso)
-        raiz.addView(progresso)
-        raiz.addView(palco, LinearLayout.LayoutParams(-1, 0, 1f))
+        palco = FrameLayout(this)
+        montarEstrutura()
         setContentView(raiz)
         aplicarTema()
         if (sessionId == 0L) {
@@ -236,6 +278,65 @@ class MainActivity : Activity() {
         } else {
             tentarReconectar()
         }
+    }
+
+    /**
+     * Monta a estrutura conforme a largura: celular com barra
+     * flutuante embaixo, tablet a partir de 600dp com trilho
+     * lateral e conteúdo largo. Reaproveita as mesmas vistas,
+     * então sessão, pasta e tela atual sobrevivem à rotação.
+     */
+    private fun montarEstrutura() {
+        listOf<View>(cabecalho, caixaAviso, progresso, rolagem, barra)
+            .forEach { vista ->
+                (vista.parent as? ViewGroup)?.removeView(vista)
+            }
+        palco.removeAllViews()
+        raiz.removeAllViews()
+        if (tablet) {
+            raiz.orientation = LinearLayout.HORIZONTAL
+            barra.orientation = LinearLayout.VERTICAL
+            barra.layoutParams = LinearLayout.LayoutParams(dp(104), -1).apply {
+                setMargins(dp(12), dp(12), dp(4), dp(12))
+            }
+            raiz.addView(barra)
+            val coluna = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            coluna.addView(cabecalho)
+            coluna.addView(caixaAviso)
+            coluna.addView(progresso)
+            palco.addView(rolagem, FrameLayout.LayoutParams(-1, -1))
+            coluna.addView(palco, LinearLayout.LayoutParams(-1, 0, 1f))
+            raiz.addView(coluna, LinearLayout.LayoutParams(0, -1, 1f))
+            // Grade larga com respiro, sem cartão esticado de
+            // ponta a ponta em tela muito larga.
+            conteudo.setPadding(dp(28), dp(10), dp(28), dp(36))
+        } else {
+            raiz.orientation = LinearLayout.VERTICAL
+            barra.orientation = LinearLayout.HORIZONTAL
+            barra.layoutParams =
+                FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                    setMargins(dp(16), 0, dp(16), dp(14))
+                }
+            raiz.addView(cabecalho)
+            raiz.addView(caixaAviso)
+            raiz.addView(progresso)
+            palco.addView(rolagem, FrameLayout.LayoutParams(-1, -1))
+            palco.addView(barra)
+            raiz.addView(palco, LinearLayout.LayoutParams(-1, 0, 1f))
+            // Espaço no fim para a barra flutuante não cobrir nada.
+            conteudo.setPadding(dp(16), dp(8), dp(16), dp(108))
+        }
+    }
+
+    override fun onConfigurationChanged(novaConfig: Configuration) {
+        super.onConfigurationChanged(novaConfig)
+        // Rotação ou dobra: remonta trilho ou barra e redesenha
+        // a tela atual no novo formato, sem perder a sessão.
+        montarEstrutura()
+        aplicarTema()
+        redesenharAtual()
     }
 
     // Pasta mãe de um caminho, sem barra no fim. Devolve o
@@ -351,11 +452,95 @@ class MainActivity : Activity() {
             if (borda != null) setStroke(dp(1), borda)
         }
 
+    /**
+     * Fundo de cartão, campo e barra nos dois modos. Sólido:
+     * azul noite fechado. Liquid glass: vidro translúcido com
+     * brilho superior, gradiente claro no topo caindo para azul
+     * transparente, e borda luminosa. O texto continua claro
+     * sobre o fundo escuro desfocado simulado.
+     */
+    private fun fundoSuperficie(raio: Int = 18): GradientDrawable =
+        if (modoVidro) {
+            GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.argb(112, 255, 255, 255),
+                    Color.argb(46, 170, 210, 255),
+                    Color.argb(30, 80, 130, 200)
+                )
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(raio).toFloat()
+                setStroke(dp(1), Color.argb(175, 225, 242, 255))
+            }
+        } else {
+            fundoArredondado(Color.rgb(16, 34, 54), raio, corBorda)
+        }
+
+    private fun fundoCampo(raio: Int = 13): GradientDrawable =
+        if (modoVidro) {
+            GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.argb(72, 255, 255, 255),
+                    Color.argb(34, 150, 195, 240)
+                )
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(raio).toFloat()
+                setStroke(dp(1), Color.argb(140, 210, 235, 255))
+            }
+        } else {
+            fundoArredondado(corCampo, raio, corBorda)
+        }
+
+    /**
+     * Fundo da tela: azul noite com brilho âmbar do farol no
+     * topo. No liquid glass os brilhos âmbar e azul ficam mais
+     * fortes e difusos, simulando o fundo desfocado atrás do
+     * vidro, sem custo de desfoque real a cada quadro.
+     */
+    private fun fundoTela(): LayerDrawable {
+        val base = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            if (modoVidro) {
+                intArrayOf(
+                    Color.rgb(8, 22, 46),
+                    Color.rgb(10, 34, 68),
+                    Color.rgb(6, 16, 36)
+                )
+            } else {
+                intArrayOf(
+                    Color.rgb(5, 14, 28),
+                    Color.rgb(10, 32, 58),
+                    Color.rgb(7, 20, 40)
+                )
+            }
+        )
+        fun brilho(cor: Int, centroX: Float, centroY: Float, raio: Int) =
+            GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(cor, Color.TRANSPARENT)
+            ).apply {
+                gradientType = GradientDrawable.RADIAL_GRADIENT
+                gradientRadius = dp(raio).toFloat()
+                setGradientCenter(centroX, centroY)
+            }
+        val ambar = brilho(
+            Color.argb(if (modoVidro) 150 else 105, 245, 176, 65),
+            0.5f, 0.02f, if (modoVidro) 380 else 320
+        )
+        val azul = brilho(
+            Color.argb(if (modoVidro) 130 else 70, 56, 140, 220),
+            0.08f, 0.95f, 360
+        )
+        return LayerDrawable(arrayOf(base, ambar, azul))
+    }
+
     // Desenho de borda a borda: sem pedir isso, o Android pinta a
     // faixa da barra de status de preto a partir do notch. Aqui as
-    // barras ficam transparentes sobre o fundo do app e só os
-    // ícones mudam conforme o tema, escuros no claro e claros no
-    // escuro, para continuarem legíveis.
+    // barras ficam transparentes sobre o fundo azul noite do app
+    // e os ícones ficam claros nos dois modos, sem faixa preta.
     private fun aplicarInsets(vista: View, insets: WindowInsets): WindowInsets {
             val topo: Int
             val baixo: Int
@@ -423,32 +608,19 @@ class MainActivity : Activity() {
     }
 
     private fun atualizarBarrasSistemaInterno() {
-        val iconesEscuros = !temaEscuro
+        // Fundo escuro nos dois modos: ícones claros sempre.
         if (Build.VERSION.SDK_INT >= 30) {
-            val aparencia = if (iconesEscuros) {
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            } else {
-                0
-            }
             window.insetsController?.setSystemBarsAppearance(
-                aparencia,
+                0,
                 WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                     WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             )
         } else {
             @Suppress("DEPRECATION")
-            var flags = window.decorView.systemUiVisibility
-            @Suppress("DEPRECATION")
-            flags = if (iconesEscuros) {
-                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
-                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-            } else {
-                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and
+            window.decorView.systemUiVisibility =
+                window.decorView.systemUiVisibility and
+                    View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and
                     View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
-            }
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = flags
         }
     }
 
@@ -486,18 +658,20 @@ class MainActivity : Activity() {
             text = getString(R.string.app_name)
             textSize = 19f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         subtituloCabecalho = TextView(this).apply {
             text = getString(R.string.cabecalho_subtitulo)
             textSize = 12f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
         }
         textos.addView(tituloCabecalho)
         textos.addView(subtituloCabecalho)
         linha.addView(textos)
-        botaoTema = botaoPequeno(getString(R.string.tema)) {
-            prefs.edit().putBoolean(CHAVE_TEMA, !temaEscuro).apply()
-            aplicarTema()
-            abrir(telaAtual)
+        botaoTema = botaoPequeno(rotuloAparencia()) {
+            aplicarAparencia(if (modoVidro) MODO_SOLIDO else MODO_VIDRO)
         }
         linha.addView(botaoTema)
         return linha
@@ -510,42 +684,161 @@ class MainActivity : Activity() {
         subtituloCabecalho.setTextColor(corSuave)
     }
 
+    private fun rotuloAparencia(): String = getString(
+        if (modoVidro) R.string.aparencia_vidro else R.string.aparencia_solida
+    )
+
     private fun aplicarTema() {
-        raiz.setBackgroundColor(corFundo)
+        raiz.background = fundoTela()
         atualizarBarrasSistema()
         aviso.setTextColor(corTexto)
-        aviso.background = fundoArredondado(
-            if (temaEscuro) Color.rgb(38, 52, 40) else Color.rgb(231, 246, 238),
-            14,
-            if (temaEscuro) Color.rgb(58, 92, 70) else Color.rgb(178, 226, 200)
-        )
-        barra.background = fundoArredondado(corCartao, 26, corBorda)
-        atualizarBarra()
+        caixaAviso.background = fundoSuperficie(16)
+        // Barra cápsula: vidro translúcido no liquid glass,
+        // azul noite fechado no sólido.
+        barra.background = fundoSuperficie(28)
+        if (::botaoTema.isInitialized) botaoTema.text = rotuloAparencia()
+        atualizarBarra(forcar = true)
     }
 
-    private fun atualizarBarra() {
+    /**
+     * Troca sólido e liquid glass na hora, guardando a escolha.
+     * Sessão, pasta aberta, pilha do voltar e texto digitado nos
+     * campos ficam como estão: só o desenho da tela atual é
+     * refeito no modo novo, sem reconectar.
+     */
+    private fun aplicarAparencia(modo: String) {
+        if ((modo == MODO_VIDRO) == modoVidro) return
+        val digitados = mutableListOf<String>()
+        coletarCampos(conteudo, digitados)
+        val rolagemY = rolagem.scrollY
+        prefs.edit().putString(CHAVE_APARENCIA, modo).apply()
+        aplicarTema()
+        redesenharAtual()
+        val campos = mutableListOf<EditText>()
+        coletarEditTexts(conteudo, campos)
+        campos.forEachIndexed { indice, campo ->
+            digitados.getOrNull(indice)?.let { texto ->
+                if (campo.text.toString() != texto) campo.setText(texto)
+            }
+        }
+        rolagem.post { rolagem.scrollTo(0, rolagemY) }
+        if (!backupRodando) mostrarAviso(getString(R.string.aparencia_aplicada))
+    }
+
+    private fun coletarCampos(vista: View, saida: MutableList<String>) {
+        if (vista is EditText) saida.add(vista.text.toString())
+        if (vista is ViewGroup) {
+            for (i in 0 until vista.childCount) {
+                coletarCampos(vista.getChildAt(i), saida)
+            }
+        }
+    }
+
+    private fun coletarEditTexts(vista: View, saida: MutableList<EditText>) {
+        if (vista is EditText) saida.add(vista)
+        if (vista is ViewGroup) {
+            for (i in 0 until vista.childCount) {
+                coletarEditTexts(vista.getChildAt(i), saida)
+            }
+        }
+    }
+
+    /** Redesenha a tela atual sem registrar passo do voltar. */
+    private fun redesenharAtual() {
+        when (telaAtual) {
+            "Painel" -> telaPainel()
+            "Apps" -> telaApps()
+            "Arquivos" -> telaArquivos()
+            "Atalhos" -> telaAtalhos()
+            "Ajustes" -> telaAjustes()
+            "Bloqueado" -> telaBloqueado()
+            "Conectando" -> Unit
+            else -> telaConectar()
+        }
+    }
+
+    /**
+     * Limpa o conteúdo com transição suave de aba: o contêiner
+     * entra com opacidade e leve subida, sem atrasar a
+     * navegação nem o voltar.
+     */
+    private fun limparConteudo() {
+        conteudo.removeAllViews()
+        conteudo.alpha = 0f
+        conteudo.translationY = dp(10).toFloat()
+        conteudo.animate().alpha(1f).translationY(0f).setDuration(240).start()
+    }
+
+    /**
+     * Barra inteligente por contexto: desconectado só Conectar
+     * e Ajustes; conectado, as abas do servidor. Itens entram
+     * animados quando o conjunto muda.
+     */
+    private fun itensBarra(): List<String> =
+        if (conectado) {
+            listOf("Painel", "Apps", "Arquivos", "Atalhos", "Ajustes")
+        } else {
+            listOf("Conectar", "Ajustes")
+        }
+
+    private fun atualizarBarra(forcar: Boolean = false) {
+        val itens = itensBarra()
+        val conjuntoMudou = itens != ultimosItensBarra
+        if (!forcar && !conjuntoMudou && barra.childCount == itens.size) {
+            // Só o item ativo pode ter mudado: repinta os botões
+            // existentes sem reconstruir nem animar de novo.
+            itens.forEachIndexed { indice, rotulo ->
+                (barra.getChildAt(indice) as? Button)?.let { botao ->
+                    botao.text = rotuloTela(rotulo)
+                    pintarItemBarra(botao, rotulo == telaAtual)
+                }
+            }
+            return
+        }
+        ultimosItensBarra = itens
         barra.removeAllViews()
-        listOf("Painel", "Apps", "Arquivos", "Atalhos", "Ajustes").forEach { rotulo ->
-            val ativo = rotulo == telaAtual
-            barra.addView(Button(this).apply {
+        itens.forEachIndexed { indice, rotulo ->
+            val botao = Button(this).apply {
                 text = rotuloTela(rotulo)
-                textSize = 11f
+                textSize = if (tablet) 12.5f else 11f
                 isAllCaps = false
                 typeface = Typeface.DEFAULT_BOLD
-                setTextColor(if (ativo) corDestaque else corSuave)
-                background = if (ativo) {
-                    fundoArredondado(
-                        if (temaEscuro) Color.rgb(18, 48, 62) else Color.rgb(224, 240, 247), 999
-                    )
-                } else {
-                    fundoArredondado(Color.TRANSPARENT, 999)
-                }
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
                 stateListAnimator = null
-                layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                    setMargins(dp(2), 0, dp(2), 0)
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                layoutParams = if (tablet) {
+                    LinearLayout.LayoutParams(-1, dp(58)).apply {
+                        setMargins(0, dp(3), 0, dp(3))
+                    }
+                } else {
+                    LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                        setMargins(dp(2), 0, dp(2), 0)
+                    }
                 }
                 setOnClickListener { abrir(rotulo) }
-            })
+            }
+            pintarItemBarra(botao, rotulo == telaAtual)
+            barra.addView(botao)
+            if (conjuntoMudou) {
+                botao.alpha = 0f
+                if (tablet) {
+                    botao.translationX = -dp(14).toFloat()
+                } else {
+                    botao.translationY = dp(14).toFloat()
+                }
+                botao.animate().alpha(1f).translationX(0f).translationY(0f)
+                    .setStartDelay(indice * 45L).setDuration(260).start()
+            }
+        }
+    }
+
+    private fun pintarItemBarra(botao: Button, ativo: Boolean) {
+        botao.setTextColor(if (ativo) corDestaque else corSuave)
+        botao.background = if (ativo) {
+            fundoArredondado(Color.argb(52, 240, 165, 40), 999, corDestaque)
+        } else {
+            fundoArredondado(Color.TRANSPARENT, 999)
         }
     }
 
@@ -571,22 +864,22 @@ class MainActivity : Activity() {
     private fun aplicarIdioma(escolha: String) {
         prefs.edit().putString(Idioma.CHAVE, escolha).apply()
         Idioma.aplicarNaTela(this)
-        botaoTema.text = getString(R.string.tema)
+        botaoTema.text = rotuloAparencia()
         telaAjustes()
         mostrarAviso(getString(R.string.idioma_aplicado))
     }
 
-    private fun cartao(): LinearLayout {
+    private fun cartao(pai: LinearLayout = conteudo): LinearLayout {
         val cartao = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = fundoArredondado(corCartao, 18, corBorda)
+            background = fundoSuperficie(18)
             elevation = dp(1).toFloat()
             setPadding(dp(14), dp(14), dp(14), dp(14))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
                 setMargins(0, 0, 0, dp(12))
             }
         }
-        conteudo.addView(cartao)
+        pai.addView(cartao)
         return cartao
     }
 
@@ -595,6 +888,7 @@ class MainActivity : Activity() {
             text = texto
             textSize = 14f
             setTextColor(corTexto)
+            setLineSpacing(0f, 1.2f)
             setPadding(0, dp(3), 0, dp(3))
         }
         pai.addView(vista)
@@ -619,6 +913,7 @@ class MainActivity : Activity() {
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(corTexto)
+            setLineSpacing(0f, 1.2f)
             setPadding(0, dp(2), 0, dp(2))
         }
         pai.addView(vista)
@@ -630,8 +925,10 @@ class MainActivity : Activity() {
             text = texto
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.rgb(180, 83, 9))
-            background = fundoArredondado(Color.TRANSPARENT, 99, Color.rgb(217, 119, 6))
+            setTextColor(corDestaque)
+            background = fundoArredondado(
+                Color.argb(40, 240, 165, 40), 99, corDestaque
+            )
             setPadding(dp(10), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
                 setMargins(0, dp(2), 0, dp(11))
@@ -640,8 +937,9 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Campo com fundo suave, borda clara e altura normal, bem
-     * visível no tema claro e no escuro. Rótulo curto logo acima.
+     * Campo com fundo da superfície atual, sólido ou vidro, e
+     * altura flexível. Rótulo curto logo acima, quebrando linha
+     * quando o idioma pede mais espaço.
      */
     private fun campo(
         rotulo: String,
@@ -660,7 +958,7 @@ class MainActivity : Activity() {
             setTextColor(corTexto)
             setHintTextColor(corSuave)
             hint = dica
-            background = fundoArredondado(corCampo, 13, corBorda)
+            background = fundoCampo(13)
             setPadding(dp(12), dp(12), dp(12), dp(12))
             isSingleLine = true
             if (senha) inputType = InputType.TYPE_CLASS_TEXT or
@@ -683,10 +981,11 @@ class MainActivity : Activity() {
             textSize = 15f
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            setTextColor(corSobreDestaque)
             background = fundoArredondado(corDestaque, 15)
             stateListAnimator = null
-            setPadding(dp(10), dp(14), dp(10), dp(14))
+            minHeight = dp(52)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
                 setMargins(0, dp(9), 0, dp(2))
             }
@@ -707,9 +1006,10 @@ class MainActivity : Activity() {
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(corTexto)
-            background = fundoArredondado(Color.TRANSPARENT, 13, corBorda)
+            background = fundoCampo(13)
             stateListAnimator = null
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            minHeight = dp(48)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
                 setMargins(0, dp(9), 0, dp(2))
             }
@@ -726,9 +1026,10 @@ class MainActivity : Activity() {
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(corTexto)
-            background = fundoArredondado(Color.TRANSPARENT, 12, corBorda)
+            background = fundoCampo(12)
             stateListAnimator = null
-            setPadding(dp(9), dp(7), dp(9), dp(7))
+            minHeight = dp(44)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
             layoutParams = LinearLayout.LayoutParams(-2, -2)
             setOnClickListener { acao() }
         }
@@ -742,7 +1043,9 @@ class MainActivity : Activity() {
         pai.addView(linha)
         if (divisor) {
             pai.addView(View(this).apply {
-                setBackgroundColor(corBorda)
+                setBackgroundColor(
+                    if (modoVidro) Color.argb(70, 210, 235, 255) else corBorda
+                )
                 layoutParams = LinearLayout.LayoutParams(-1, dp(1))
             })
         }
@@ -820,7 +1123,7 @@ class MainActivity : Activity() {
             imagem.setImageBitmap(bitmap)
             imagem.visibility = View.VISIBLE
             letraView.visibility = View.GONE
-            caixa.background = fundoArredondado(corCampo, 13)
+            caixa.background = fundoCampo(13)
         }
         cacheIcones[url]?.let {
             mostrar(it)
@@ -849,6 +1152,11 @@ class MainActivity : Activity() {
             runOnUiThread {
                 val esperando = iconesAguardando.remove(url).orEmpty()
                 if (baixado != null) {
+                    // Teto do cache em memória: descarta os mais
+                    // antigos em vez de crescer sem limite.
+                    while (cacheIcones.size >= 64) {
+                        cacheIcones.remove(cacheIcones.keys.first())
+                    }
                     cacheIcones[url] = baixado
                     esperando.forEach { it(baixado) }
                 }
@@ -881,12 +1189,16 @@ class MainActivity : Activity() {
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(corTexto)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(0f, 1.15f)
         })
         if (subtitulo.isNotEmpty()) {
             textos.addView(TextView(this).apply {
                 text = subtitulo
                 textSize = 12.5f
                 setTextColor(corSuave)
+                setLineSpacing(0f, 1.2f)
                 setPadding(0, dp(2), 0, 0)
             })
         }
@@ -905,14 +1217,22 @@ class MainActivity : Activity() {
         )
         trackTintList = ColorStateList(
             arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-            intArrayOf(corVerde, if (temaEscuro) Color.rgb(58, 76, 90) else Color.rgb(203, 216, 226))
+            intArrayOf(corVerde, Color.rgb(58, 76, 90))
         )
         setOnCheckedChangeListener { _, marcado -> aoMudar(marcado) }
     }
 
     private fun mostrarAviso(mensagem: String) {
         aviso.text = mensagem
-        aviso.visibility = if (mensagem.isEmpty()) View.GONE else View.VISIBLE
+        if (mensagem.isEmpty()) {
+            caixaAviso.visibility = View.GONE
+        } else {
+            caixaAviso.visibility = View.VISIBLE
+            caixaAviso.alpha = 0f
+            caixaAviso.translationY = -dp(6).toFloat()
+            caixaAviso.animate().alpha(1f).translationY(0f)
+                .setDuration(200).start()
+        }
     }
 
     /** Roda um comando no núcleo fora da tela e entrega o JSON. */
@@ -990,6 +1310,14 @@ class MainActivity : Activity() {
     }
 
     private fun abrir(rotulo: String) {
+        if (bloqueado) {
+            mostrarAviso(getString(R.string.confirme_digital))
+            return
+        }
+        if (!conectado && rotulo != "Conectar" && rotulo != "Ajustes") {
+            telaConectar()
+            return
+        }
         if (conectado && rotulo != telaAtual) registrarPasso()
         when (rotulo) {
             "Painel" -> telaPainel()
@@ -997,7 +1325,10 @@ class MainActivity : Activity() {
             "Arquivos" -> telaArquivos()
             "Atalhos" -> telaAtalhos()
             "Ajustes" -> telaAjustes()
-            else -> telaConectar()
+            else -> {
+                if (telaAtual == "Conectando") tentativaReconectar++
+                telaConectar()
+            }
         }
     }
 
@@ -1007,7 +1338,6 @@ class MainActivity : Activity() {
         }
         conectado = true
         demo = exemplo
-        barra.visibility = View.VISIBLE
         telaPainel()
     }
 
@@ -1036,12 +1366,13 @@ class MainActivity : Activity() {
 
     private fun telaBloqueado() {
         renderizacaoAtual += 1
+        bloqueado = true
         telaAtual = "Bloqueado"
         atualizarCabecalho(
             getString(R.string.app_name),
             getString(R.string.desbloqueio_digital)
         )
-        conteudo.removeAllViews()
+        limparConteudo()
         val cartao = cartao()
         rotuloForte(getString(R.string.confirme_digital), cartao)
         rotuloSuave(getString(R.string.use_digital_abrir), cartao)
@@ -1067,6 +1398,7 @@ class MainActivity : Activity() {
                 override fun onAuthenticationSucceeded(
                     result: BiometricPrompt.AuthenticationResult?
                 ) {
+                    bloqueado = false
                     mostrarAviso("")
                     if (conectado) abrir(telaAtual) else tentarReconectar()
                 }
@@ -1115,7 +1447,7 @@ class MainActivity : Activity() {
             getString(R.string.reconectando_ultimo)
         )
         atualizarBarra()
-        conteudo.removeAllViews()
+        limparConteudo()
         val cartao = cartao()
         rotuloForte(getString(R.string.conectando), cartao)
         rotuloSuave(getString(R.string.tentando_rede_local_tailscale), cartao)
@@ -1150,7 +1482,7 @@ class MainActivity : Activity() {
             getString(R.string.cabecalho_subtitulo)
         )
         atualizarBarra()
-        conteudo.removeAllViews()
+        limparConteudo()
         val cartao = cartao()
         rotuloForte(getString(R.string.como_quer_conectar), cartao)
         rotuloSuave(getString(R.string.conectar_explicacao), cartao)
@@ -1159,9 +1491,7 @@ class MainActivity : Activity() {
         var mostrandoLocal = true
         val seg = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = fundoArredondado(
-                if (temaEscuro) Color.rgb(28, 43, 55) else Color.rgb(226, 234, 240), 14
-            )
+            background = fundoCampo(14)
             setPadding(dp(4), dp(4), dp(4), dp(4))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
                 setMargins(0, dp(10), 0, dp(4))
@@ -1171,13 +1501,18 @@ class MainActivity : Activity() {
         lateinit var botaoLocal: Button
         lateinit var botaoTailscale: Button
         fun pintarSeg() {
-            listOf(botaoLocal to mostrandoLocal, botaoTailscale to !mostrandoLocal)
-                .forEach { (botao, ativo) ->
-                    botao.background = fundoArredondado(
-                        if (ativo) corCartao else Color.TRANSPARENT, 10
+            fun pintar(botao: Button, ativo: Boolean) {
+                botao.background = if (ativo) {
+                    fundoArredondado(
+                        Color.argb(52, 240, 165, 40), 10, corDestaque
                     )
-                    botao.setTextColor(if (ativo) corTexto else corSuave)
+                } else {
+                    fundoArredondado(Color.TRANSPARENT, 10)
                 }
+                botao.setTextColor(if (ativo) corDestaque else corSuave)
+            }
+            pintar(botaoLocal, mostrandoLocal)
+            pintar(botaoTailscale, !mostrandoLocal)
         }
         fun botaoSeg(rotulo: String, local: Boolean): Button = Button(this).apply {
             text = rotulo
@@ -1298,9 +1633,9 @@ class MainActivity : Activity() {
     ) {
         val cartao = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = fundoArredondado(corCartao, 18, corBorda)
+            background = fundoSuperficie(18)
             elevation = dp(1).toFloat()
-            setPadding(dp(14), dp(13), dp(14), dp(13))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
         cartao.addView(TextView(this).apply {
@@ -1308,12 +1643,15 @@ class MainActivity : Activity() {
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(corSuave)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         })
         cartao.addView(TextView(this).apply {
             text = valor
-            textSize = 23f
+            textSize = if (tablet) 24f else 19f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(corTexto)
+            setLineSpacing(0f, 1.1f)
             setPadding(0, dp(3), 0, dp(5))
         })
         if (fracao != null) {
@@ -1324,7 +1662,7 @@ class MainActivity : Activity() {
                 progress = (fracao.coerceIn(0f, 1f) * 100).toInt()
                 progressTintList = ColorStateList.valueOf(corDestaque)
                 progressBackgroundTintList = ColorStateList.valueOf(
-                    if (temaEscuro) Color.rgb(35, 52, 66) else Color.rgb(226, 234, 240)
+                    Color.argb(90, 150, 190, 220)
                 )
                 layoutParams = LinearLayout.LayoutParams(-1, dp(7))
             })
@@ -1334,28 +1672,218 @@ class MainActivity : Activity() {
                 text = detalhe
                 textSize = 12f
                 setTextColor(corSuave)
+                setLineSpacing(0f, 1.2f)
                 setPadding(0, dp(6), 0, 0)
             })
         }
         pai.addView(cartao)
     }
 
-    private fun gradeMedidores(
-        a: (LinearLayout) -> Unit,
-        b: (LinearLayout) -> Unit
-    ) {
+    /** Linha de cartões com o mesmo peso, grade larga no tablet. */
+    private fun gradeCartoes(itens: List<(LinearLayout) -> Unit>) {
         val grade = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
-                setMargins(0, 0, 0, dp(10))
+                setMargins(0, 0, 0, dp(12))
             }
         }
-        a(grade)
-        grade.addView(View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(10), 1)
-        })
-        b(grade)
+        itens.forEachIndexed { indice, item ->
+            if (indice > 0) {
+                grade.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(10), 1)
+                })
+            }
+            item(grade)
+        }
         conteudo.addView(grade)
+    }
+
+    /**
+     * Anel central grande de armazenamento, âmbar no sólido e
+     * de vidro com borda luminosa e brilho superior no liquid
+     * glass. Percentual e tamanhos no centro, sem cortar.
+     */
+    private fun anelArmazenamento(
+        nomeDisco: String,
+        usado: Double?,
+        total: Double?
+    ) {
+        val fracao = if (usado != null && total != null && total > 0) {
+            (usado / total).toFloat().coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+        val cartao = cartao()
+        val rotulo = TextView(this).apply {
+            text = getString(R.string.armazenamento).uppercase(localeAtual())
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corSuave)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        cartao.addView(rotulo)
+        val tamanho = dp(if (tablet) 232 else 196)
+        val moldura = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(tamanho, tamanho).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                setMargins(0, dp(10), 0, dp(6))
+            }
+        }
+        moldura.addView(object : View(this) {
+            private val tinta = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+            }
+            override fun onDraw(canvas: Canvas) {
+                val margem = dp(14).toFloat()
+                val caixa = RectF(margem, margem, width - margem, height - margem)
+                // Trilho do anel: fechado no sólido, vidro no glass.
+                tinta.strokeWidth = dp(16).toFloat()
+                tinta.color = if (modoVidro) {
+                    Color.argb(66, 190, 220, 255)
+                } else {
+                    Color.rgb(30, 55, 80)
+                }
+                canvas.drawArc(caixa, 0f, 360f, false, tinta)
+                if (fracao > 0f) {
+                    tinta.color = corDestaque
+                    canvas.drawArc(caixa, -90f, 360f * fracao, false, tinta)
+                }
+                if (modoVidro) {
+                    // Borda luminosa externa e brilho superior.
+                    tinta.strokeWidth = dp(1).toFloat()
+                    tinta.color = Color.argb(175, 230, 245, 255)
+                    val fora = dp(4).toFloat()
+                    canvas.drawArc(
+                        RectF(fora, fora, width - fora, height - fora),
+                        0f, 360f, false, tinta
+                    )
+                    tinta.strokeWidth = dp(5).toFloat()
+                    tinta.color = Color.argb(120, 255, 255, 255)
+                    canvas.drawArc(caixa, -155f, 70f, false, tinta)
+                }
+            }
+        }, FrameLayout.LayoutParams(-1, -1))
+        val centro = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(-1, -1).apply {
+                setMargins(dp(34), dp(34), dp(34), dp(34))
+            }
+        }
+        centro.addView(TextView(this).apply {
+            text = if (usado != null && total != null && total > 0) {
+                "${(fracao * 100).toInt()}%"
+            } else {
+                getString(R.string.sem_dados)
+            }
+            textSize = if (tablet) 40f else 34f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(corTexto)
+            gravity = Gravity.CENTER
+        })
+        centro.addView(TextView(this).apply {
+            text = nomeDisco
+            textSize = 12.5f
+            setTextColor(corSuave)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        moldura.addView(centro)
+        cartao.addView(moldura)
+        val detalhe = TextView(this).apply {
+            text = if (usado != null && total != null && total > 0) {
+                getString(
+                    R.string.armazenamento_detalhe, gb(usado), gb(total)
+                ) + " · " + getString(R.string.livres, gb(total - usado))
+            } else {
+                getString(R.string.sem_dados)
+            }
+            textSize = 13f
+            setTextColor(corSuave)
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.25f)
+        }
+        cartao.addView(detalhe)
+    }
+
+    /**
+     * Rodando agora em cápsulas: uma cápsula por app ligado,
+     * tocar abre a aba Apps. Busca a lista pelo mesmo comando
+     * da aba Apps, sem mudar a lógica de rede.
+     */
+    private fun rodandoAgora(renderizacao: Int) {
+        val cartao = cartao()
+        rotuloForte(getString(R.string.rodando_agora), cartao)
+        val area = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(2))
+        }
+        cartao.addView(area)
+        comando(
+            JSONObject().put("cmd", "apps"),
+            aoFalhar = { conteudo.removeView(cartao) }
+        ) { dados ->
+            if (renderizacao != renderizacaoAtual) return@comando
+            val lista = dados.optJSONArray("items") ?: JSONArray()
+            apps = lista
+            val rodando = mutableListOf<String>()
+            for (i in 0 until lista.length()) {
+                val app = lista.getJSONObject(i)
+                if (app.optBoolean("running")) {
+                    rodando.add(
+                        app.optString("title", app.optString("id"))
+                    )
+                }
+            }
+            if (rodando.isEmpty()) {
+                rotuloSuave(getString(R.string.nenhum_app_rodando), area)
+                return@comando
+            }
+            val porLinha = if (tablet) 5 else 3
+            rodando.chunked(porLinha).forEach { grupo ->
+                val linhaCapsulas = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                        setMargins(0, dp(3), 0, dp(3))
+                    }
+                }
+                grupo.forEachIndexed { indice, nome ->
+                    if (indice > 0) {
+                        linhaCapsulas.addView(View(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(dp(8), 1)
+                        })
+                    }
+                    linhaCapsulas.addView(TextView(this).apply {
+                        text = "● $nome"
+                        textSize = 12.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(corTexto)
+                        gravity = Gravity.CENTER
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        background = fundoArredondado(
+                            Color.argb(44, 52, 199, 123), 999, corVerde
+                        )
+                        minHeight = dp(40)
+                        setPadding(dp(10), dp(9), dp(10), dp(9))
+                        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                        isClickable = true
+                        setOnClickListener { abrir("Apps") }
+                    })
+                }
+                // Completa a última linha para a cápsula não esticar.
+                repeat(porLinha - grupo.size) {
+                    linhaCapsulas.addView(View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                    })
+                }
+                area.addView(linhaCapsulas)
+            }
+        }
     }
 
     /**
@@ -1370,7 +1898,7 @@ class MainActivity : Activity() {
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(corTexto)
-            background = fundoArredondado(corCartao, 14, corBorda)
+            background = fundoSuperficie(14)
             stateListAnimator = null
             minHeight = dp(50)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
@@ -1417,7 +1945,7 @@ class MainActivity : Activity() {
             )
         )
         atualizarBarra()
-        conteudo.removeAllViews()
+        limparConteudo()
         if (demo) selo(getString(R.string.dados_exemplo))
         val renderizacao = renderizacaoAtual
         comando(JSONObject().put("cmd", "dashboard")) { dados ->
@@ -1446,7 +1974,7 @@ class MainActivity : Activity() {
             linhaEstado.addView(botaoPequeno(getString(R.string.trocar)) {
                 conectado = false
                 demo = false
-                barra.visibility = View.GONE
+                pilhaVoltar.clear()
                 telaConectar()
             })
 
@@ -1459,61 +1987,68 @@ class MainActivity : Activity() {
             val discoUsado = disco?.let { numeroOuNulo(it, "used_bytes") }
             val discoTotal = disco?.let { numeroOuNulo(it, "total_bytes") }
 
-            gradeMedidores(
-                { grade ->
-                    medidor(
-                        grade, getString(R.string.cpu),
-                        if (cpu == null) getString(R.string.sem_dados) else "${cpu.toInt()}%",
-                        cpu?.let { (it / 100.0).toFloat() },
-                        ""
-                    )
-                },
-                { grade ->
-                    medidor(
-                        grade, getString(R.string.memoria), gb(memUsada),
-                        if (memUsada != null && memTotal != null && memTotal > 0) {
-                            (memUsada / memTotal).toFloat()
-                        } else {
-                            null
-                        },
-                        if (memTotal == null) "" else getString(R.string.de_total, gb(memTotal))
-                    )
-                }
+            anelArmazenamento(
+                TextosNucleo.traduzir(
+                    this,
+                    disco?.optString("name", getString(R.string.disco))
+                        ?: getString(R.string.disco)
+                ),
+                discoUsado,
+                discoTotal
             )
-            gradeMedidores(
-                { grade ->
-                    medidor(
-                        grade, TextosNucleo.traduzir(
-                            this,
-                            disco?.optString("name", getString(R.string.disco))
-                                ?: getString(R.string.disco)
-                        ),
-                        if (discoUsado != null && discoTotal != null && discoTotal > 0) {
-                            "${(discoUsado / discoTotal * 100).toInt()}%"
-                        } else {
-                            getString(R.string.sem_dados)
-                        },
-                        if (discoUsado != null && discoTotal != null && discoTotal > 0) {
-                            (discoUsado / discoTotal).toFloat()
-                        } else {
-                            null
-                        },
-                        if (discoUsado != null && discoTotal != null && discoTotal > 0) {
-                            getString(R.string.livres, gb(discoTotal - discoUsado))
-                        } else {
+            gradeCartoes(
+                listOf(
+                    { grade ->
+                        medidor(
+                            grade, getString(R.string.cpu),
+                            if (cpu == null) {
+                                getString(R.string.sem_dados)
+                            } else {
+                                "${cpu.toInt()}%"
+                            },
+                            cpu?.let { (it / 100.0).toFloat() },
                             ""
-                        }
-                    )
-                },
-                { grade ->
-                    medidor(
-                        grade, getString(R.string.temperatura),
-                        if (temp == null) getString(R.string.sem_dados) else "${temp.toInt()} °C",
-                        temp?.let { (it / 100.0).toFloat() },
-                        if (temp == null) "" else getString(R.string.dentro_do_normal)
-                    )
-                }
+                        )
+                    },
+                    { grade ->
+                        medidor(
+                            grade, getString(R.string.memoria), gb(memUsada),
+                            if (memUsada != null && memTotal != null &&
+                                memTotal > 0
+                            ) {
+                                (memUsada / memTotal).toFloat()
+                            } else {
+                                null
+                            },
+                            if (memTotal == null) {
+                                ""
+                            } else {
+                                getString(R.string.de_total, gb(memTotal))
+                            }
+                        )
+                    },
+                    { grade ->
+                        medidor(
+                            grade, getString(
+                                if (tablet) R.string.temperatura
+                                else R.string.temperatura_curta
+                            ),
+                            if (temp == null) {
+                                getString(R.string.sem_dados)
+                            } else {
+                                "${temp.toInt()} °C"
+                            },
+                            temp?.let { (it / 100.0).toFloat() },
+                            if (temp == null) {
+                                ""
+                            } else {
+                                getString(R.string.dentro_do_normal)
+                            }
+                        )
+                    }
+                )
             )
+            rodandoAgora(renderizacao)
             for (i in 1 until discos.length()) {
                 val extra = discos.getJSONObject(i)
                 val cartaoDisco = cartao()
@@ -1558,7 +2093,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun corDoApp(id: String): Int = when (id.lowercase()) {
+    private fun corDoApp(idMinusculo: String): Int = when (idMinusculo) {
         "jellyfin" -> Color.rgb(124, 58, 237)
         "qbittorrent" -> Color.rgb(37, 99, 235)
         "domus" -> corVerde
@@ -1572,7 +2107,7 @@ class MainActivity : Activity() {
         telaAtual = "Apps"
         atualizarCabecalho(getString(R.string.nav_apps), getString(R.string.apps_subtitulo))
         atualizarBarra()
-        conteudo.removeAllViews()
+        limparConteudo()
         if (demo) selo(getString(R.string.dados_exemplo))
         val renderizacao = renderizacaoAtual
         comando(JSONObject().put("cmd", "apps")) { dados ->
@@ -1587,6 +2122,7 @@ class MainActivity : Activity() {
             for (i in 0 until lista.length()) {
                 val app = lista.getJSONObject(i)
                 val id = app.optString("id")
+                val idMinusculo = id.lowercase(Locale.ROOT)
                 val titulo = app.optString("title", id)
                 val rodando = app.optBoolean("running")
                 val cartao = cartao!!
@@ -1595,10 +2131,10 @@ class MainActivity : Activity() {
                     iconeApp(
                         app,
                         titulo.take(1).uppercase(localeAtual()).ifEmpty { "A" },
-                        corDoApp(id)
+                        corDoApp(idMinusculo)
                     )
                 )
-                val descricao = when (id.lowercase()) {
+                val descricao = when (idMinusculo) {
                     "jellyfin" -> getString(R.string.filmes_series)
                     "qbittorrent" -> getString(R.string.downloads)
                     "domus" -> getString(R.string.casa_inteligente)
@@ -1634,28 +2170,59 @@ class MainActivity : Activity() {
                 acoes.addView(View(this).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(8), 1)
                 })
-                val caixaLogs = TextView(this).apply {
+                val textoLogs = TextView(this).apply {
                     textSize = 11.5f
                     typeface = Typeface.MONOSPACE
                     setTextColor(Color.rgb(183, 228, 199))
-                    background = fundoArredondado(Color.rgb(10, 18, 24), 12)
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    setLineSpacing(0f, 1.2f)
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                }
+                val caixaLogs = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                    background = fundoArredondado(Color.rgb(10, 18, 24), 12, corBorda)
+                    setPadding(dp(12), dp(8), dp(6), dp(10))
                     visibility = View.GONE
                     layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
                         setMargins(dp(53), dp(0), 0, dp(10))
                     }
                 }
+                caixaLogs.addView(textoLogs)
+                caixaLogs.addView(Button(this).apply {
+                    text = "×"
+                    textSize = 18f
+                    isAllCaps = false
+                    typeface = Typeface.DEFAULT_BOLD
+                    contentDescription = getString(R.string.fechar)
+                    setTextColor(corTexto)
+                    background = fundoArredondado(Color.TRANSPARENT, 999)
+                    stateListAnimator = null
+                    minWidth = dp(44)
+                    minHeight = dp(44)
+                    setPadding(dp(8), dp(2), dp(8), dp(2))
+                    layoutParams = LinearLayout.LayoutParams(-2, -2)
+                    setOnClickListener {
+                        caixaLogs.animate().alpha(0f).setDuration(160)
+                            .withEndAction {
+                                caixaLogs.visibility = View.GONE
+                                caixaLogs.alpha = 1f
+                            }.start()
+                    }
+                })
                 acoes.addView(botaoPequeno(getString(R.string.ver_logs)) {
                     if (caixaLogs.visibility == View.VISIBLE) {
                         caixaLogs.visibility = View.GONE
                     } else {
                         comando(JSONObject().put("cmd", "app_logs").put("id", id)) { resp ->
-                            caixaLogs.text = TextosNucleo.traduzir(
+                            textoLogs.text = TextosNucleo.traduzir(
                                 this,
                                 resp.optString("logs")
                                     .ifEmpty { getString(R.string.sem_logs) }
                             )
+                            caixaLogs.alpha = 0f
                             caixaLogs.visibility = View.VISIBLE
+                            caixaLogs.animate().alpha(1f)
+                                .setDuration(200).start()
                         }
                     }
                 })
@@ -1663,7 +2230,13 @@ class MainActivity : Activity() {
                 cartao.addView(caixaLogs)
                 if (i < lista.length() - 1) {
                     cartao.addView(View(this).apply {
-                        setBackgroundColor(corBorda)
+                        setBackgroundColor(
+                            if (modoVidro) {
+                                Color.argb(70, 210, 235, 255)
+                            } else {
+                                corBorda
+                            }
+                        )
                         layoutParams = LinearLayout.LayoutParams(-1, dp(1))
                     })
                 }
@@ -1681,7 +2254,9 @@ class MainActivity : Activity() {
     }
 
     private fun nomeDoArquivo(uri: Uri): String {
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        contentResolver.query(
+            uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+        )?.use { cursor ->
             val coluna = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (coluna >= 0 && cursor.moveToFirst()) {
                 cursor.getString(coluna)?.let { return it }
@@ -1697,19 +2272,35 @@ class MainActivity : Activity() {
         progresso.visibility = View.VISIBLE
         mostrarAviso("")
         executor.execute {
+            var grandeDemais = false
             val bytes = try {
-                contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                contentResolver.openInputStream(uri)?.use { entrada ->
+                    val saida = java.io.ByteArrayOutputStream()
+                    val bloco = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val lidos = entrada.read(bloco)
+                        if (lidos < 0) break
+                        total += lidos
+                        if (total > LIMITE_ENVIO) {
+                            grandeDemais = true
+                            break
+                        }
+                        saida.write(bloco, 0, lidos)
+                    }
+                    if (grandeDemais) null else saida.toByteArray()
+                }
             } catch (e: Exception) {
                 null
             }
             runOnUiThread {
                 progresso.visibility = View.GONE
-                if (bytes == null) {
-                    mostrarAviso(getString(R.string.nao_deu_ler_arquivo))
+                if (grandeDemais) {
+                    mostrarAviso(getString(R.string.arquivo_grande_demais))
                     return@runOnUiThread
                 }
-                if (bytes.size > LIMITE_ENVIO) {
-                    mostrarAviso(getString(R.string.arquivo_grande_demais))
+                if (bytes == null) {
+                    mostrarAviso(getString(R.string.nao_deu_ler_arquivo))
                     return@runOnUiThread
                 }
                 comando(
@@ -1804,7 +2395,7 @@ class MainActivity : Activity() {
         override fun onDraw(canvas: android.graphics.Canvas) {
             val w = width.toFloat()
             val h = height.toFloat()
-            tinta.color = if (temaEscuro) Color.rgb(28, 43, 55) else Color.rgb(224, 240, 247)
+            tinta.color = if (modoVidro) Color.argb(70, 170, 210, 255) else Color.rgb(20, 42, 66)
             canvas.drawRoundRect(0f, 0f, w, h, dp(13).toFloat(), dp(13).toFloat(), tinta)
             tinta.color = corDestaque
             tinta.style = android.graphics.Paint.Style.STROKE
@@ -1822,11 +2413,12 @@ class MainActivity : Activity() {
         layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
     }
 
-    private fun corDaPasta(nome: String): Int = when (nome.lowercase()) {
-        "filmes" -> Color.rgb(217, 119, 6)
-        "fotos" -> Color.rgb(124, 58, 237)
-        else -> Color.rgb(217, 119, 6)
-    }
+    private fun corDaPasta(nome: String): Int =
+        if (nome.equals("fotos", ignoreCase = true)) {
+            Color.rgb(124, 58, 237)
+        } else {
+            Color.rgb(217, 119, 6)
+        }
 
 
     private fun guardarPasta() {
@@ -1849,7 +2441,7 @@ class MainActivity : Activity() {
             getString(R.string.arquivos_escolha_subtitulo)
         )
         atualizarBarra()
-        conteudo.removeAllViews()
+        limparConteudo()
         if (demo) selo(getString(R.string.dados_exemplo))
         rotuloSuave(getString(R.string.toque_disco_pasta))
         val renderizacao = renderizacaoAtual
@@ -1860,7 +2452,14 @@ class MainActivity : Activity() {
                 val vazio = cartao()
                 rotuloSuave(getString(R.string.nenhuma_pasta_inicial), vazio)
             }
-            for (i in 0 until lista.length()) {
+            val indices = (0 until lista.length()).toList()
+            val porLinha = if (tablet) 2 else 1
+            for (grupo in indices.chunked(porLinha)) {
+                val linhaGrade = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                conteudo.addView(linhaGrade)
+                for (i in grupo) {
                 val item = lista.getJSONObject(i)
                 val nomeBruto = item.optString("name").ifEmpty { getString(R.string.pasta) }
                 val destino = item.optString("path")
@@ -1873,7 +2472,13 @@ class MainActivity : Activity() {
                         getString(R.string.midia_pasta)
                     else -> nomeBruto
                 }
-                val cartao = cartao()
+                val cartao = cartao(linhaGrade).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                        setMargins(
+                            if (i == grupo.first()) 0 else dp(10), 0, 0, dp(12)
+                        )
+                    }
+                }
                 val ehDisco = item.optString("kind") == "disk"
                 val linhaPasta = linha(cartao, divisor = false)
                 linhaPasta.setPadding(0, dp(8), 0, dp(8))
@@ -1934,6 +2539,13 @@ class MainActivity : Activity() {
                         telaArquivos()
                     }
                 }
+                }
+                // Última linha incompleta não estica o cartão.
+                if (grupo.size < porLinha) {
+                    linhaGrade.addView(View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+                    })
+                }
             }
         }
     }
@@ -1950,7 +2562,7 @@ class MainActivity : Activity() {
             getString(R.string.arquivos_enviar_subtitulo)
         )
         atualizarBarra()
-        conteudo.removeAllViews()
+        limparConteudo()
         if (demo) selo(getString(R.string.dados_exemplo))
         val acoes = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1963,10 +2575,11 @@ class MainActivity : Activity() {
             textSize = 14.5f
             isAllCaps = false
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+            setTextColor(corSobreDestaque)
             background = fundoArredondado(corDestaque, 15)
             stateListAnimator = null
-            setPadding(dp(10), dp(14), dp(10), dp(14))
+            minHeight = dp(52)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             setOnClickListener { escolherArquivo() }
         }
@@ -2052,7 +2665,8 @@ class MainActivity : Activity() {
                         telaArquivos()
                     }
                 } else {
-                    val extensao = nomeBruto.substringAfterLast('.', "").lowercase()
+                    val extensao = nomeBruto.substringAfterLast('.', "")
+                        .lowercase(Locale.ROOT)
                     val cor = when (extensao) {
                         "mp4", "mkv", "avi", "mov" -> corDestaque
                         "pdf" -> corVerde
@@ -2127,7 +2741,7 @@ class MainActivity : Activity() {
         telaAtual = "Atalhos"
         atualizarCabecalho(getString(R.string.nav_atalhos), getString(R.string.atalhos_subtitulo))
         atualizarBarra()
-        conteudo.removeAllViews()
+        limparConteudo()
         if (demo) selo(getString(R.string.dados_exemplo))
         val renderizacao = renderizacaoAtual
         comando(JSONObject().put("cmd", "apps")) { dados ->
@@ -2139,19 +2753,17 @@ class MainActivity : Activity() {
                 Triple("qbittorrent", "qBittorrent", getString(R.string.downloads)),
                 Triple("domus", "Domus", getString(R.string.casa_inteligente))
             )
+            val porId = HashMap<String, JSONObject>(lista.length())
+            for (i in 0 until lista.length()) {
+                val app = lista.getJSONObject(i)
+                porId[app.optString("id")] = app
+            }
             val cartao = cartao()
             servicos.forEachIndexed { indice, (id, nome, descricao) ->
-                var url: String? = null
-                var appServico: JSONObject? = null
-                for (i in 0 until lista.length()) {
-                    val app = lista.getJSONObject(i)
-                    if (app.optString("id") == id) {
-                        appServico = app
-                        if (!app.isNull("web_url")) {
-                            url = app.optString("web_url").ifEmpty { null }
-                        }
-                    }
-                }
+                val appServico = porId[id]
+                val url = appServico
+                    ?.takeUnless { it.isNull("web_url") }
+                    ?.optString("web_url")?.ifEmpty { null }
                 val linhaServico = linha(cartao, divisor = indice < servicos.size - 1)
                 linhaServico.addView(
                     iconeApp(
@@ -2189,20 +2801,39 @@ class MainActivity : Activity() {
         telaAtual = "Ajustes"
         atualizarCabecalho(getString(R.string.nav_ajustes), getString(R.string.ajustes_subtitulo))
         atualizarBarra()
-        conteudo.removeAllViews()
+        limparConteudo()
         if (demo) selo(getString(R.string.dados_exemplo))
         val cartao = cartao()
-        val linhaTema = linha(cartao)
+        val linhaAparencia = linha(cartao)
         textosDaLinha(
-            linhaTema,
-            getString(R.string.tema),
-            getString(R.string.tema_descricao)
+            linhaAparencia,
+            getString(R.string.aparencia),
+            getString(R.string.aparencia_descricao)
         )
-        linhaTema.addView(botaoPequeno(getString(R.string.alternar)) {
-            prefs.edit().putBoolean(CHAVE_TEMA, !temaEscuro).apply()
-            aplicarTema()
-            telaAjustes()
-        })
+        val opcoesAparencia = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(11))
+        }
+        listOf(
+            MODO_SOLIDO to R.string.aparencia_solida,
+            MODO_VIDRO to R.string.aparencia_vidro
+        ).forEach { (modo, rotuloId) ->
+            val selecionado = (modo == MODO_VIDRO) == modoVidro
+            opcoesAparencia.addView(botaoPequeno(getString(rotuloId)) {
+                aplicarAparencia(modo)
+            }.apply {
+                if (selecionado) {
+                    setTextColor(corDestaque)
+                    background = fundoArredondado(
+                        Color.argb(52, 240, 165, 40), 12, corDestaque
+                    )
+                }
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                }
+            })
+        }
+        cartao.addView(opcoesAparencia)
         val linhaIdioma = linha(cartao)
         textosDaLinha(
             linhaIdioma,
@@ -2226,8 +2857,7 @@ class MainActivity : Activity() {
                 if (selecionado) {
                     setTextColor(corDestaque)
                     background = fundoArredondado(
-                        if (temaEscuro) Color.rgb(18, 48, 62)
-                        else Color.rgb(224, 240, 247),
+                        Color.argb(52, 240, 165, 40),
                         12,
                         corDestaque
                     )
@@ -2419,11 +3049,15 @@ class MainActivity : Activity() {
         }
         botaoSecundario(getString(R.string.sair_conta), sobre) {
             prefs.edit().putBoolean(CHAVE_SAIU, true).apply()
-            comando(JSONObject().put("cmd", "logout")) {
-                conectado = false
-                demo = false
-                barra.visibility = View.GONE
+            if (!conectado) {
                 telaConectar()
+            } else {
+                comando(JSONObject().put("cmd", "logout")) {
+                    conectado = false
+                    demo = false
+                    pilhaVoltar.clear()
+                    telaConectar()
+                }
             }
         }
     }
@@ -2529,7 +3163,9 @@ class MainActivity : Activity() {
         private const val CHAVE_TAILSCALE = "tailscale_addr"
         private const val CHAVE_USUARIO = "username"
         private const val CHAVE_LEMBRAR = "lembrar_senha"
-        private const val CHAVE_TEMA = "tema_escuro"
+        private const val CHAVE_APARENCIA = "aparencia"
+        private const val MODO_SOLIDO = "solido"
+        private const val MODO_VIDRO = "vidro"
         private const val CHAVE_DIGITAL = "desbloqueio_digital"
         private const val CHAVE_RECONECTAR = "reconectar_automatico"
         private const val CHAVE_SAIU = "saiu_da_conta"

@@ -10,6 +10,9 @@
 mod i18n;
 
 #[cfg(windows)]
+mod icone_bandeja;
+
+#[cfg(windows)]
 mod app;
 
 #[cfg(windows)]

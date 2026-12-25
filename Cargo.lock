@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "farol-android"
-version = "0.2.25"
+version = "2.0.0"
 dependencies = [
  "farol-core",
  "jni",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "farol-core"
-version = "0.2.25"
+version = "2.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1465,11 +1465,10 @@ dependencies = [
 
 [[package]]
 name = "farol-windows"
-version = "0.2.25"
+version = "2.0.0"
 dependencies = [
  "farol-core",
  "gpui",
- "image",
  "keyring",
  "raw-window-handle",
  "rfd",

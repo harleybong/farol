@@ -16,11 +16,12 @@ use std::time::Duration;
 
 use farol_core::Session;
 use gpui::{
-    canvas, div, ease_in_out, ease_out_quint, img, linear_color_stop, linear_gradient, prelude::*,
-    px, rgb, size, Animation, AnimationExt, AnyElement, App, Application, Bounds, ClipboardItem,
-    Context, Div, ElementId, ElementInputHandler, EntityInputHandler, ExternalPaths, FocusHandle,
-    FontWeight, Image, ImageFormat, KeyDownEvent, Pixels, Point, ScrollHandle, SharedString,
-    TitlebarOptions, UTF16Selection, Window, WindowBounds, WindowOptions,
+    canvas, div, ease_in_out, ease_out_quint, img, linear_color_stop, linear_gradient, point,
+    prelude::*, px, rgb, rgba, size, Animation, AnimationExt, AnyElement, App, Application, Bounds,
+    ClipboardItem, Context, Div, ElementId, ElementInputHandler, EntityInputHandler, ExternalPaths,
+    FocusHandle, FontWeight, Image, ImageFormat, KeyDownEvent, PathBuilder, Pixels, Point,
+    ScrollHandle, SharedString, TitlebarOptions, UTF16Selection, Window, WindowBounds,
+    WindowOptions,
 };
 use serde_json::{json, Value};
 
@@ -48,6 +49,32 @@ impl Tela {
             Tela::Arquivos => 3,
             Tela::Atalhos => 4,
             Tela::Ajustes => 5,
+        }
+    }
+}
+
+/// Dois modos de interface, escolha nos Ajustes e aplicada
+/// na hora sem tocar sessão, pasta ou estado: sólido azul
+/// noite com brilho âmbar e liquid glass com a mesma
+/// estrutura em cartões de vidro translúcido.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum ModoUi {
+    Solido,
+    Vidro,
+}
+
+impl ModoUi {
+    fn para_config(self) -> &'static str {
+        match self {
+            ModoUi::Solido => "solido",
+            ModoUi::Vidro => "vidro",
+        }
+    }
+
+    fn de_config(valor: Option<&str>) -> Self {
+        match valor {
+            Some("vidro") => ModoUi::Vidro,
+            _ => ModoUi::Solido,
         }
     }
 }
@@ -96,6 +123,8 @@ enum Acao {
     SairConta,
     Kofi,
     Idioma(PreferenciaIdioma),
+    ModoUi(ModoUi),
+    FecharLogs,
 }
 
 enum Mensagem {
@@ -104,10 +133,14 @@ enum Mensagem {
     // para a interface não precisar reconhecer frases em
     // português para saber se mapeou ou desmapeou.
     Smb(String, EfeitoSmb),
-    // Fim do download do instalador, sucesso ou falha.
-    Instalador(String),
+    // Fim do download do instalador, sucesso ou falha. A
+    // falha mantém o botão de tentar de novo nos Ajustes.
+    Instalador(String, bool),
+    // Progresso do download do instalador, 0 a 100 quando o
+    // servidor informa o tamanho total.
+    ProgressoInstalador(u8),
     Comando(Value),
-    Icone(String, Vec<u8>),
+    Icone(String, Option<Vec<u8>>),
     EscolhaArquivo(String),
 }
 
@@ -140,9 +173,12 @@ struct Tema {
     amarelo: u32,
     brilho: u32,
     brilho2: u32,
+    ambar: u32,
+    escuro: bool,
+    vidro: bool,
 }
 
-fn tema_de(escuro: bool) -> Tema {
+fn tema_de(escuro: bool, vidro: bool) -> Tema {
     if escuro {
         Tema {
             fundo: 0x0b1622,
@@ -164,8 +200,12 @@ fn tema_de(escuro: bool) -> Tema {
             azul_claro: 0x16425e,
             vermelho: 0xff6b6b,
             amarelo: 0xffd166,
-            brilho: 0x1a5a7d,
+            // Brilho âmbar do farol sobre o azul noite.
+            brilho: 0x8a5a14,
             brilho2: 0x0d3d33,
+            ambar: 0xffb43a,
+            escuro: true,
+            vidro,
         }
     } else {
         Tema {
@@ -188,8 +228,11 @@ fn tema_de(escuro: bool) -> Tema {
             azul_claro: 0xd8edf6,
             vermelho: 0xd92d20,
             amarelo: 0xf4a261,
-            brilho: 0xbfe3f2,
+            brilho: 0xf6d9a8,
             brilho2: 0xc9f2df,
+            ambar: 0xd97706,
+            escuro: false,
+            vidro,
         }
     }
 }
@@ -199,6 +242,28 @@ fn degrade(angulo: f32, de: u32, para: u32) -> gpui::Background {
         angulo,
         linear_color_stop(rgb(de), 0.0),
         linear_color_stop(rgb(para), 1.0),
+    )
+}
+
+/// Cor com transparência, para o vidro do modo liquid glass.
+fn cor_alpha(cor: u32, alpha: u8) -> gpui::Rgba {
+    rgba((cor << 8) | u32::from(alpha))
+}
+
+/// Degradê translúcido: é assim que o fundo desfocado âmbar
+/// e azul e os cartões de vidro são feitos no GPUI, que não
+/// tem desfoque de fundo nativo nesta cópia.
+fn degrade_alpha(
+    angulo: f32,
+    de: u32,
+    alpha_de: u8,
+    para: u32,
+    alpha_para: u8,
+) -> gpui::Background {
+    linear_gradient(
+        angulo,
+        linear_color_stop(cor_alpha(de, alpha_de), 0.0),
+        linear_color_stop(cor_alpha(para, alpha_para), 1.0),
     )
 }
 
@@ -236,10 +301,10 @@ struct Farol {
     focus: FocusHandle,
     scroll: ScrollHandle,
     tela: Tela,
-    geracao: u64,
     conectado: bool,
     demo: bool,
     escuro: bool,
+    modo_ui: ModoUi,
     ocupado: bool,
     aviso: String,
     local_addr: String,
@@ -253,6 +318,12 @@ struct Farol {
     raizes: Vec<Value>,
     logo: Arc<Image>,
     icones: HashMap<String, Arc<Image>>,
+    // Ordem de uso dos ícones para o cache limitado: o menos
+    // usado sai quando passa do teto, e falha de download é
+    // lembrada para não pedir o mesmo ícone quebrado a cada
+    // redesenho.
+    icones_ordem: VecDeque<String>,
+    icones_falha: HashSet<String>,
     icones_pendentes: HashSet<String>,
     caminho: String,
     upload_path: String,
@@ -274,6 +345,8 @@ struct Farol {
     atualizacao_versao: String,
     atualizacao_url: String,
     baixando_atualizacao: bool,
+    progresso_atualizacao: Option<u8>,
+    atualizacao_falhou: bool,
     campo_ativo: Option<Campo>,
     cursor: usize,
     marcado: Option<(usize, usize)>,
@@ -287,6 +360,13 @@ struct Farol {
     fechar_bandeja_flag: Arc<AtomicBool>,
     hwnd: Arc<AtomicIsize>,
     barra_titulo_escuro: Option<bool>,
+    // Visibilidade desejada: escondida para a bandeja, a
+    // janela nunca ressuscita sozinha com mudança de tela,
+    // sessão ou monitor. Só bandeja, segunda abertura e
+    // clique no atalho marcam desejo de aparecer.
+    deseja_visivel: Arc<AtomicBool>,
+    // Animações em repetição só com a janela visível.
+    animar: bool,
 }
 
 impl Farol {
@@ -302,10 +382,10 @@ impl Farol {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             tela: Tela::Conectar,
-            geracao: 1,
             conectado: false,
             demo: false,
             escuro: true,
+            modo_ui: ModoUi::Solido,
             ocupado: false,
             aviso: String::new(),
             local_addr: String::new(),
@@ -322,6 +402,8 @@ impl Farol {
                 include_bytes!("../../assets/icon.png").to_vec(),
             )),
             icones: HashMap::new(),
+            icones_ordem: VecDeque::new(),
+            icones_falha: HashSet::new(),
             icones_pendentes: HashSet::new(),
             caminho: "/DATA".into(),
             upload_path: String::new(),
@@ -343,6 +425,8 @@ impl Farol {
             atualizacao_versao: String::new(),
             atualizacao_url: String::new(),
             baixando_atualizacao: false,
+            progresso_atualizacao: None,
+            atualizacao_falhou: false,
             campo_ativo: None,
             cursor: 0,
             marcado: None,
@@ -355,6 +439,8 @@ impl Farol {
             fechar_bandeja_flag: Arc::new(AtomicBool::new(true)),
             hwnd: Arc::new(AtomicIsize::new(0)),
             barra_titulo_escuro: None,
+            deseja_visivel: Arc::new(AtomicBool::new(!minimizado)),
+            animar: !minimizado,
         };
         app.carregar_config();
         app.fechar_bandeja_flag
@@ -415,10 +501,12 @@ impl Farol {
         self.smb_letter = v["smb_letter"].as_str().unwrap_or("Z").into();
         self.smb_user = v["smb_user"].as_str().unwrap_or("").into();
         self.escuro = v["escuro"].as_bool().unwrap_or(true);
+        self.modo_ui = ModoUi::de_config(v["modo_ui"].as_str());
         self.iniciar_com_windows = v["iniciar_com_windows"].as_bool().unwrap_or(false);
         self.fechar_para_bandeja = v["fechar_para_bandeja"].as_bool().unwrap_or(true);
         self.reconectar = v["reconectar"].as_bool().unwrap_or(true);
         self.lembrar_senha = v["lembrar_senha"].as_bool().unwrap_or(true);
+        self.smb_persistent = v["smb_persistent"].as_bool().unwrap_or(true);
         self.idioma_preferencia = PreferenciaIdioma::de_config(v["idioma"].as_str());
         if self.lembrar_senha && !self.username.is_empty() {
             if let Ok(entry) = keyring::Entry::new("farol", &self.username) {
@@ -438,10 +526,12 @@ impl Farol {
             "smb_letter": self.smb_letter,
             "smb_user": self.smb_user,
             "escuro": self.escuro,
+            "modo_ui": self.modo_ui.para_config(),
             "iniciar_com_windows": self.iniciar_com_windows,
             "fechar_para_bandeja": self.fechar_para_bandeja,
             "reconectar": self.reconectar,
             "lembrar_senha": self.lembrar_senha,
+            "smb_persistent": self.smb_persistent,
             "idioma": self.idioma_preferencia.para_config(),
         });
         let caminho = Self::caminho_config();
@@ -479,7 +569,6 @@ impl Farol {
     fn ir_para(&mut self, tela: Tela) {
         if self.tela != tela {
             self.tela = tela;
-            self.geracao += 1;
             self.campo_ativo = None;
         }
         match tela {
@@ -517,7 +606,6 @@ impl Farol {
                 self.conectado = true;
                 self.demo = false;
                 self.tela = Tela::Painel;
-                self.geracao += 1;
                 self.atualizar_tudo();
             } else if data["demo"] == true && self.tela == Tela::Conectar {
                 self.aviso.clear();
@@ -525,7 +613,6 @@ impl Farol {
                 self.demo = true;
                 self.base = "exemplo".into();
                 self.tela = Tela::Painel;
-                self.geracao += 1;
                 self.atualizar_tudo();
             } else if data.get("cpu_percent").is_some() || data.get("disks").is_some() {
                 self.dashboard = Some(data.clone());
@@ -640,7 +727,6 @@ impl Farol {
                 self.conectado = false;
                 self.demo = false;
                 self.tela = Tela::Conectar;
-                self.geracao += 1;
                 self.dashboard = None;
                 self.apps.clear();
                 self.arquivos.clear();
@@ -663,15 +749,44 @@ impl Farol {
                     self.smb_status = texto.clone();
                     self.aviso = texto;
                 }
-                Mensagem::Instalador(texto) => {
+                Mensagem::Instalador(texto, sucesso) => {
                     self.baixando_atualizacao = false;
+                    self.progresso_atualizacao = None;
+                    self.atualizacao_falhou = !sucesso;
                     self.aviso = texto;
+                }
+                Mensagem::ProgressoInstalador(pct) => {
+                    if self.progresso_atualizacao != Some(pct) {
+                        self.progresso_atualizacao = Some(pct);
+                        self.aviso = self.tf(Chave::BaixandoProgresso, &[&pct.to_string()]);
+                    }
                 }
                 Mensagem::Icone(url, bytes) => {
                     self.icones_pendentes.remove(&url);
-                    if let Some(formato) = formato_imagem(&bytes) {
-                        self.icones
-                            .insert(url, Arc::new(Image::from_bytes(formato, bytes)));
+                    match bytes.and_then(|b| formato_imagem(&b).map(|f| (f, b))) {
+                        Some((formato, bytes)) => {
+                            const TETO_ICONES: usize = 64;
+                            if !self.icones.contains_key(&url) {
+                                self.icones_ordem.push_back(url.clone());
+                            }
+                            self.icones
+                                .insert(url, Arc::new(Image::from_bytes(formato, bytes)));
+                            while self.icones.len() > TETO_ICONES {
+                                match self.icones_ordem.pop_front() {
+                                    Some(antiga) => {
+                                        self.icones.remove(&antiga);
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                        // Falha lembrada: sem isso cada redesenho
+                        // pedia o ícone quebrado de novo.
+                        None => {
+                            if self.icones_falha.len() < 128 {
+                                self.icones_falha.insert(url);
+                            }
+                        }
                     }
                 }
                 Mensagem::Comando(cmd) => self.comando(cmd),
@@ -884,10 +999,21 @@ impl Farol {
     fn executar(&mut self, acao: Acao, cx: &mut Context<Self>) {
         match acao {
             Acao::Navegar(tela) => {
-                if self.conectado {
+                // Menu inteligente: sem conexão só Ajustes
+                // abre, o resto espera o servidor.
+                if self.conectado || tela == Tela::Ajustes {
                     self.ir_para(tela);
                 }
             }
+            Acao::ModoUi(modo) => {
+                // Troca na hora, sem perder sessão, pasta nem
+                // estado: só o desenho muda.
+                if modo != self.modo_ui {
+                    self.modo_ui = modo;
+                    self.salvar_config();
+                }
+            }
+            Acao::FecharLogs => self.logs.clear(),
             Acao::Entrar => {
                 let cmd = json!({
                     "cmd": "login",
@@ -1004,7 +1130,6 @@ impl Farol {
             }
             Acao::Tema => {
                 self.escuro = !self.escuro;
-                self.geracao += 1;
                 self.salvar_config();
             }
             Acao::Alternar(nome) => {
@@ -1043,6 +1168,8 @@ impl Farol {
             Acao::BaixarInstalador => {
                 if !self.baixando_atualizacao && !self.atualizacao_url.is_empty() {
                     self.baixando_atualizacao = true;
+                    self.atualizacao_falhou = false;
+                    self.progresso_atualizacao = None;
                     self.aviso = self.t(Chave::BaixandoInstalador).into();
                     baixar_e_abrir_instalador(
                         self.atualizacao_url.clone(),
@@ -1143,19 +1270,10 @@ impl Farol {
         let _ = menu.append(&abrir);
         let _ = menu.append(&apps);
         let _ = menu.append(&sair);
-        let rgba = image::load_from_memory(include_bytes!("../../assets/icon.png"))
-            .map(|img| {
-                img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
-                    .to_rgba8()
-                    .into_raw()
-            })
-            .unwrap_or_else(|_| {
-                let mut reserva = Vec::with_capacity(32 * 32 * 4);
-                for _ in 0..32 * 32 {
-                    reserva.extend_from_slice(&[11, 126, 164, 255]);
-                }
-                reserva
-            });
+        // Pixels RGBA 32 por 32 embutidos, gerados do ícone
+        // existente: sem a dependência image só para reduzir
+        // o ícone da bandeja na abertura.
+        let rgba: Vec<u8> = crate::icone_bandeja::ICONE_BANDEJA_RGBA.to_vec();
         // O handler age direto na API do Windows, sem depender da
         // fila da interface. Minimizada na bandeja, a janela pode
         // não rodar quadro nenhum, e era assim que o Abrir ficava
@@ -1218,9 +1336,13 @@ impl Farol {
         }
     }
 
-    // Chamado pelo relógio da interface a cada 50 ms: recebe
-    // respostas, ações da bandeja e o minimizar da abertura.
-    fn pulso(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // Chamado pelo relógio da interface: recebe respostas,
+    // ações da bandeja e o minimizar da abertura. Devolve o
+    // intervalo até o próximo pulso, ritmo por estado:
+    // escondido ou minimizado dorme 1 s sem animar, ocupado
+    // ou digitando responde em 50 ms, visível parado confere
+    // a cada 250 ms.
+    fn pulso(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
         let mut mudou = self.receber();
         if self.hwnd.load(Ordering::SeqCst) == 0 {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1252,13 +1374,31 @@ impl Farol {
         }
         let hwnd_atual = self.hwnd.load(Ordering::SeqCst);
         self.pulsos = self.pulsos.saturating_add(1);
+        if consumir_sinal_mostrar() {
+            self.deseja_visivel.store(true, Ordering::SeqCst);
+        }
         if hwnd_atual != 0 {
             // Cliente exatamente no tamanho do layout, sem
             // corte na direita nem faixa transparente, e
             // nenhuma janela auxiliar visível no começo.
-            corrigir_tamanho_cliente(hwnd_atual);
+            // Só nos primeiros pulsos e quando visível: a
+            // conferência de tamanho a cada pulso para sempre
+            // era trabalho repetido sem mudança possível, a
+            // janela não redimensiona pela mão da pessoa.
             if self.pulsos <= 100 {
+                corrigir_tamanho_cliente(hwnd_atual);
                 esconder_auxiliares(hwnd_atual);
+            }
+            // Janela escondida nunca ressuscita com mudança
+            // de tela, sessão ou monitor: se apareceu sem
+            // pedido da bandeja ou da segunda abertura, some
+            // de novo.
+            if !self.deseja_visivel.load(Ordering::SeqCst)
+                && self.minimizar_pendente == 0
+                && !janela_escondida(hwnd_atual)
+            {
+                ajustar_barra_tarefas(hwnd_atual, false);
+                esconder_janela(hwnd_atual);
             }
         }
         if hwnd_atual != 0
@@ -1269,6 +1409,7 @@ impl Farol {
         {
             // Minimizar pelo botão da barra também some de
             // verdade para a bandeja, sem moldura fantasma.
+            self.deseja_visivel.store(false, Ordering::SeqCst);
             ajustar_barra_tarefas(hwnd_atual, false);
             esconder_janela(hwnd_atual);
         }
@@ -1277,8 +1418,12 @@ impl Farol {
             self.barra_titulo_escuro = Some(self.escuro);
         }
         match self.tray_acao.swap(0, Ordering::SeqCst) {
-            1 => mudou = true,
+            1 => {
+                self.deseja_visivel.store(true, Ordering::SeqCst);
+                mudou = true;
+            }
             2 if self.conectado => {
+                self.deseja_visivel.store(true, Ordering::SeqCst);
                 self.ir_para(Tela::Apps);
                 mudou = true;
             }
@@ -1288,8 +1433,27 @@ impl Farol {
             }
             _ => {}
         }
+        let escondida =
+            hwnd_atual != 0 && (janela_escondida(hwnd_atual) || janela_minimizada(hwnd_atual));
+        let animar = !escondida;
+        if animar != self.animar {
+            self.animar = animar;
+            mudou = true;
+        }
         if mudou {
             cx.notify();
+        }
+        if escondida {
+            Duration::from_millis(1000)
+        } else if self.ocupado
+            || self.campo_ativo.is_some()
+            || self.baixando_atualizacao
+            || self.minimizar_pendente > 0
+            || !self.fila_comandos.is_empty()
+        {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(250)
         }
     }
 }
@@ -1308,10 +1472,40 @@ fn abrir_url(url: &str) {
         .spawn();
 }
 
-// Baixa o instalador da release para Downloads e abre ele para
-// a pessoa confirmar. Nada é instalado em silêncio.
+// Escopo da instalação atual, para a atualização respeitar
+// onde o Farol já está: executável em Program Files é
+// instalação para todos os usuários, em LocalAppData é só
+// para o usuário atual. A flag passada ao instalador baixado
+// é /ALLUSERS ou /CURRENTUSER, contrato com o instalador
+// NSIS que pergunta o escopo na instalação nova e obedece a
+// flag na atualização, sem trocar de escopo em silêncio nem
+// duplicar instalação.
+fn flag_escopo_instalacao() -> &'static str {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let caminho = exe.to_string_lossy().to_ascii_lowercase();
+    let program_files = std::env::var_os("ProgramFiles")
+        .map(|v| v.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let program_files_x86 = std::env::var_os("ProgramFiles(x86)")
+        .map(|v| v.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if (!program_files.is_empty() && caminho.starts_with(&program_files))
+        || (!program_files_x86.is_empty() && caminho.starts_with(&program_files_x86))
+    {
+        "/ALLUSERS"
+    } else {
+        "/CURRENTUSER"
+    }
+}
+
+// Baixa o instalador da release para Downloads, com progresso
+// quando o servidor informa o tamanho, confere o tamanho
+// baixado e abre ele no mesmo escopo da instalação atual
+// para a pessoa confirmar. Nada é instalado em silêncio.
+// Falha mantém a url guardada e o botão vira tentar de novo.
 fn baixar_e_abrir_instalador(url: String, tx: Sender<Mensagem>, idioma: Idioma) {
     std::thread::spawn(move || {
+        let tx_progresso = tx.clone();
         let resultado = (|| -> Result<std::path::PathBuf, String> {
             let nome = url
                 .rsplit('/')
@@ -1325,37 +1519,249 @@ fn baixar_e_abrir_instalador(url: String, tx: Sender<Mensagem>, idioma: Idioma) 
             std::fs::create_dir_all(&pasta)
                 .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
             let destino = pasta.join(nome);
-            let resposta = ureq::get(&url)
+            let agente = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(60))
+                .build();
+            let resposta = agente
+                .get(&url)
                 .set("User-Agent", "farol")
                 .call()
                 .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
+            let total: Option<u64> = resposta
+                .header("Content-Length")
+                .and_then(|v| v.parse().ok())
+                .filter(|t| *t > 0);
             let mut leitor = resposta.into_reader();
             let mut arquivo = std::fs::File::create(&destino)
                 .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
-            let baixados = std::io::copy(&mut leitor, &mut arquivo)
-                .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
+            use std::io::{Read, Write};
+            let mut buffer = [0u8; 64 * 1024];
+            let mut baixados: u64 = 0;
+            let mut ultimo_pct: i16 = -1;
+            loop {
+                let lidos = leitor
+                    .read(&mut buffer)
+                    .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
+                if lidos == 0 {
+                    break;
+                }
+                arquivo
+                    .write_all(&buffer[..lidos])
+                    .map_err(|e| formatar(idioma, Chave::InstaladorFalha, &[&e.to_string()]))?;
+                baixados += lidos as u64;
+                if let Some(total) = total {
+                    let pct = ((baixados.saturating_mul(100)) / total).min(100) as u8;
+                    if i16::from(pct) != ultimo_pct {
+                        ultimo_pct = i16::from(pct);
+                        let _ = tx_progresso.send(Mensagem::ProgressoInstalador(pct));
+                    }
+                }
+            }
             if baixados == 0 {
                 return Err(texto(idioma, Chave::InstaladorVazio).into());
             }
+            if let Some(total) = total {
+                if baixados != total {
+                    return Err(formatar(
+                        idioma,
+                        Chave::InstaladorFalha,
+                        &[&format!("{baixados}/{total}")],
+                    ));
+                }
+            }
             Ok(destino)
         })();
-        let mensagem = match resultado {
-            Ok(destino) => match std::process::Command::new(&destino).spawn() {
-                Ok(_) => formatar(
-                    idioma,
-                    Chave::InstaladorBaixadoAberto,
-                    &[&destino.display().to_string()],
+        let (mensagem, sucesso) = match resultado {
+            Ok(destino) => match std::process::Command::new(&destino)
+                .arg(flag_escopo_instalacao())
+                .spawn()
+            {
+                Ok(_) => (
+                    formatar(
+                        idioma,
+                        Chave::InstaladorBaixadoAberto,
+                        &[&destino.display().to_string()],
+                    ),
+                    true,
                 ),
-                Err(e) => formatar(
-                    idioma,
-                    Chave::InstaladorBaixadoNaoAbriu,
-                    &[&destino.display().to_string(), &e.to_string()],
+                Err(e) => (
+                    formatar(
+                        idioma,
+                        Chave::InstaladorBaixadoNaoAbriu,
+                        &[&destino.display().to_string(), &e.to_string()],
+                    ),
+                    false,
                 ),
             },
-            Err(e) => e,
+            Err(e) => (e, false),
         };
-        let _ = tx.send(Mensagem::Instalador(mensagem));
+        let _ = tx.send(Mensagem::Instalador(mensagem, sucesso));
     });
+}
+
+/// Página de código de saída do console, para decodificar a
+/// saída do net use sem quebrar acento. GetConsoleOutputCP
+/// quando há console, senão a OEMCP do sistema, que é a que
+/// o net use usa ao escrever para um cano.
+fn pagina_codigo_console() -> u32 {
+    extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+        fn GetOEMCP() -> u32;
+    }
+    let cp = unsafe { GetConsoleOutputCP() };
+    if cp != 0 {
+        cp
+    } else {
+        unsafe { GetOEMCP() }
+    }
+}
+
+/// Decodifica bytes da página de código do console para
+/// texto, pela API do Windows. Sem chute de UTF-8: era isso
+/// que quebrava o acento da mensagem do net use na tela.
+fn decodificar_console(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    extern "system" {
+        fn MultiByteToWideChar(
+            pagina: u32,
+            flags: u32,
+            entrada: *const u8,
+            tamanho: i32,
+            saida: *mut u16,
+            tamanho_saida: i32,
+        ) -> i32;
+    }
+    let pagina = pagina_codigo_console();
+    let tamanho = bytes.len() as i32;
+    let necessario =
+        unsafe { MultiByteToWideChar(pagina, 0, bytes.as_ptr(), tamanho, std::ptr::null_mut(), 0) };
+    if necessario <= 0 {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    let mut largo = vec![0u16; necessario as usize];
+    let escritos = unsafe {
+        MultiByteToWideChar(
+            pagina,
+            0,
+            bytes.as_ptr(),
+            tamanho,
+            largo.as_mut_ptr(),
+            necessario,
+        )
+    };
+    if escritos <= 0 {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    largo.truncate(escritos as usize);
+    String::from_utf16_lossy(&largo).trim().to_string()
+}
+
+/// Roda um comando sem janela e sem entrada interativa:
+/// stdin nulo garante que nenhum prompt de confirmação trave
+/// nem responda sozinho com texto inválido.
+fn rodar_sem_prompt(programa: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new(programa)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+/// Mapeamento atual da letra, se houver: caminho remoto que
+/// o net use mostra para ela, em minúsculas para comparar.
+fn mapeamento_atual(letra: &str) -> Option<String> {
+    let saida = rodar_sem_prompt("net", &["use", letra]).ok()?;
+    if !saida.status.success() {
+        return None;
+    }
+    let texto = decodificar_console(&saida.stdout);
+    // A linha do caminho remoto traz o UNC. Sem depender do
+    // rótulo, que muda com a língua do Windows: procura o
+    // primeiro trecho que começa com duas barras.
+    for linha in texto.lines() {
+        if let Some(pos) = linha.find("\\\\") {
+            let unc = linha[pos..].trim().trim_end_matches('\\');
+            if !unc.is_empty() {
+                return Some(unc.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+/// Localiza o arke.exe instalado: registro App Paths, pastas
+/// de programa e PATH, nessa ordem. Nada além disso é
+/// chutado sobre a instalação do Arke.
+fn encontrar_arke() -> Option<std::path::PathBuf> {
+    for chave in [
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\arke.exe",
+        "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\arke.exe",
+    ] {
+        if let Ok(saida) = rodar_sem_prompt("reg", &["query", chave, "/ve"]) {
+            if saida.status.success() {
+                let texto = decodificar_console(&saida.stdout);
+                for linha in texto.lines() {
+                    if let Some(pos) = linha.to_ascii_lowercase().find("arke.exe") {
+                        let inicio = linha[..pos].rfind([' ', '\t']).map(|i| i + 1).unwrap_or(0);
+                        let caminho =
+                            std::path::PathBuf::from(linha[inicio..pos + 8].trim_matches('"'));
+                        if caminho.is_file() {
+                            return Some(caminho);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for variavel in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(variavel) {
+            for resto in ["Arke\\arke.exe", "Programs\\Arke\\arke.exe"] {
+                let caminho = std::path::PathBuf::from(&base).join(resto);
+                if caminho.is_file() {
+                    return Some(caminho);
+                }
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for pasta in std::env::split_paths(&path) {
+            let caminho = pasta.join("arke.exe");
+            if caminho.is_file() {
+                return Some(caminho);
+            }
+        }
+    }
+    None
+}
+
+/// Abre o caminho de rede no Arke pela API de integração
+/// oficial dele, arke.exe --api com pedido JSON open e path
+/// UNC, conforme o desenho registrado no ESTADO. Devolve
+/// falso se o Arke não estiver instalado ou não aceitar o
+/// pedido, e aí quem chama usa a abertura normal do Windows.
+/// O formato exato da resposta do Arke não foi confirmado em
+/// aparelho real nesta rodada.
+fn abrir_no_arke(unc: &str) -> bool {
+    let Some(arke) = encontrar_arke() else {
+        return false;
+    };
+    let pedido = json!({"open": true, "path": unc}).to_string();
+    rodar_sem_prompt(&arke.to_string_lossy(), &["--api", &pedido])
+        .map(|saida| saida.status.success())
+        .unwrap_or(false)
+}
+
+/// Abre o compartilhamento: Arke com o UNC direto quando
+/// instalado, senão a letra mapeada na abertura normal.
+fn abrir_compartilhamento(letra: &str, unc: &str) {
+    if !abrir_no_arke(unc) {
+        abrir_url(&format!("{letra}\\"));
+    }
 }
 
 fn executar_smb(
@@ -1367,37 +1773,63 @@ fn executar_smb(
     persistente: bool,
     idioma: Idioma,
 ) -> (String, EfeitoSmb) {
-    let mut cmd = std::process::Command::new("net");
-    match acao {
-        "mapear" | "mapear_e_abrir" => {
-            cmd.arg("use").arg(letra).arg(unc);
-            if !usuario.is_empty() {
-                cmd.arg(format!("/user:{usuario}"));
-                if !senha.is_empty() {
-                    cmd.arg(senha);
+    // Mapear confere antes: letra já apontando para o mesmo
+    // caminho é reutilizada, letra ocupada por outro caminho
+    // é desmapeada e remapeada sem pergunta. Era a confirmação
+    // interativa do net use, sem entrada válida, que falhava
+    // com resposta inválida e acento quebrado.
+    if matches!(acao, "mapear" | "mapear_e_abrir") {
+        if let Some(atual) = mapeamento_atual(letra) {
+            if atual == unc.trim_end_matches('\\').to_ascii_lowercase() {
+                if acao == "mapear_e_abrir" {
+                    abrir_compartilhamento(letra, unc);
+                    return (
+                        formatar(idioma, Chave::SmbMapeadoAberto, &[letra, unc]),
+                        EfeitoSmb::Mapeado(letra.to_string()),
+                    );
                 }
+                return (
+                    formatar(idioma, Chave::SmbMapeado, &[letra, unc]),
+                    EfeitoSmb::Mapeado(letra.to_string()),
+                );
             }
-            cmd.arg(if persistente {
-                "/persistent:yes"
-            } else {
-                "/persistent:no"
-            });
-        }
-        "desmapear" => {
-            cmd.arg("use").arg(letra).arg("/delete").arg("/y");
-        }
-        _ => {
-            cmd.arg("use").arg(letra);
+            let _ = rodar_sem_prompt("net", &["use", letra, "/delete", "/y"]);
         }
     }
-    match cmd.output() {
+    let mut args: Vec<String> = vec!["use".into(), letra.into()];
+    match acao {
+        "mapear" | "mapear_e_abrir" => {
+            args.push(unc.into());
+            if !usuario.is_empty() {
+                args.push(format!("/user:{usuario}"));
+                if !senha.is_empty() {
+                    args.push(senha.into());
+                }
+            }
+            args.push(
+                if persistente {
+                    "/persistent:yes"
+                } else {
+                    "/persistent:no"
+                }
+                .into(),
+            );
+        }
+        "desmapear" => {
+            args.push("/delete".into());
+            args.push("/y".into());
+        }
+        _ => {}
+    }
+    let referencias: Vec<&str> = args.iter().map(String::as_str).collect();
+    match rodar_sem_prompt("net", &referencias) {
         Ok(saida) => {
-            let saida_texto = String::from_utf8_lossy(&saida.stdout).trim().to_string();
-            let erro = String::from_utf8_lossy(&saida.stderr).trim().to_string();
+            let saida_texto = decodificar_console(&saida.stdout);
+            let erro = decodificar_console(&saida.stderr);
             if saida.status.success() {
                 match acao {
                     "mapear_e_abrir" => {
-                        abrir_url(&format!("{letra}\\"));
+                        abrir_compartilhamento(letra, unc);
                         (
                             formatar(idioma, Chave::SmbMapeadoAberto, &[letra, unc]),
                             EfeitoSmb::Mapeado(letra.to_string()),
@@ -1419,7 +1851,8 @@ fn executar_smb(
                             )
                         } else {
                             // A saída do net use já vem na língua
-                            // do Windows da pessoa.
+                            // do Windows da pessoa, decodificada
+                            // na página de código do console.
                             (saida_texto, EfeitoSmb::Nenhum)
                         }
                     }
@@ -1628,12 +2061,54 @@ fn janela_minimizada(hwnd: isize) -> bool {
 
 static PLACEMENT_PRONTO: AtomicBool = AtomicBool::new(false);
 
+/// Evento nomeado que marca pedido de aparecer vindo de fora
+/// do processo, segunda abertura pelo atalho. Sem ele, o
+/// vigia de visibilidade desejada desfaria a restauração
+/// feita pela segunda instância, e sem o vigia a janela
+/// escondida ressuscitaria com mudança de tela.
+static EVENTO_MOSTRAR: AtomicIsize = AtomicIsize::new(0);
+
+fn criar_evento_mostrar() {
+    extern "system" {
+        fn CreateEventW(atributos: isize, manual: i32, inicial: i32, nome: *const u16) -> isize;
+    }
+    let nome: Vec<u16> = "FarolMostrarJanela\0".encode_utf16().collect();
+    let evento = unsafe { CreateEventW(0, 0, 0, nome.as_ptr()) };
+    EVENTO_MOSTRAR.store(evento, Ordering::SeqCst);
+}
+
+fn sinalizar_mostrar() {
+    extern "system" {
+        fn OpenEventW(acesso: u32, herda: i32, nome: *const u16) -> isize;
+        fn SetEvent(evento: isize) -> i32;
+    }
+    let mut evento = EVENTO_MOSTRAR.load(Ordering::SeqCst);
+    if evento == 0 {
+        // Segunda instância: abre o evento da primeira.
+        let nome: Vec<u16> = "FarolMostrarJanela\0".encode_utf16().collect();
+        const EVENT_MODIFY_STATE: u32 = 0x0002;
+        evento = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, nome.as_ptr()) };
+    }
+    if evento != 0 {
+        unsafe { SetEvent(evento) };
+    }
+}
+
+fn consumir_sinal_mostrar() -> bool {
+    extern "system" {
+        fn WaitForSingleObject(evento: isize, espera_ms: u32) -> u32;
+    }
+    let evento = EVENTO_MOSTRAR.load(Ordering::SeqCst);
+    evento != 0 && unsafe { WaitForSingleObject(evento, 0) } == 0
+}
+
 // Restaura direto na API do Windows: devolver o estilo normal,
 // desminimizar mostrando, trazer para frente e focar. Na
 // primeira restauração depois de nascer escondido, o GPUI
 // ainda não aplicou tamanho e posição, então a janela é
 // centrada em 880 por 560 na escala da tela aqui.
 fn restaurar_janela(hwnd: isize) {
+    sinalizar_mostrar();
     let hwnd = if hwnd == 0 { encontrar_janela() } else { hwnd };
     if hwnd == 0 {
         return;
@@ -1863,7 +2338,7 @@ fn aplicar_tema_barra_titulo(hwnd: isize, escuro: bool) {
             bandeiras: u32,
         ) -> i32;
     }
-    let tema = tema_de(escuro);
+    let tema = tema_de(escuro, false);
     let escuro_i32: i32 = if escuro { 1 } else { 0 };
     // COLORREF é BGR, o inverso do RGB usado no resto do app.
     let bgr = |cor: u32| -> u32 { ((cor & 0xff) << 16) | (cor & 0xff00) | ((cor >> 16) & 0xff) };
@@ -1941,7 +2416,7 @@ fn restaurar_instancia_existente() -> bool {
 
 impl Farol {
     fn tema(&self) -> Tema {
-        tema_de(self.escuro)
+        tema_de(self.escuro, self.modo_ui == ModoUi::Vidro)
     }
 
     fn entrada(
@@ -1951,6 +2426,9 @@ impl Farol {
         duracao_ms: u64,
         conteudo: Div,
     ) -> AnyElement {
+        if !self.animar {
+            return conteudo.w_full().min_w_0().into_any_element();
+        }
         let id = ElementId::NamedInteger(nome.into(), self.tela.indice() * 1_000 + indice);
         // Id estável por tela e só opacidade: selecionar aba não
         // reinicia a entrada nem desloca botão ou conteúdo.
@@ -1964,6 +2442,34 @@ impl Farol {
                 |el, delta| el.opacity(0.25 + 0.75 * delta),
             )
             .into_any_element()
+    }
+
+    /// Pulso em repetição só com a janela visível. Escondida
+    /// para a bandeja, o elemento nasce parado e nenhuma
+    /// animação pede quadro.
+    fn pulso_animado(
+        &self,
+        el: Div,
+        nome: &'static str,
+        duracao_ms: u64,
+        base: f32,
+        amplitude: f32,
+    ) -> AnyElement {
+        if self.animar {
+            el.with_animation(
+                nome,
+                Animation::new(Duration::from_millis(duracao_ms))
+                    .repeat()
+                    .with_easing(ease_in_out),
+                move |el, delta| {
+                    let pulso = 1.0 - (2.0 * delta - 1.0).abs();
+                    el.opacity(base + amplitude * pulso)
+                },
+            )
+            .into_any_element()
+        } else {
+            el.opacity(base + amplitude).into_any_element()
+        }
     }
 
     fn botao(
@@ -1996,6 +2502,20 @@ impl Farol {
                 .relative()
                 .hover(|s| s.shadow_lg().opacity(0.94))
                 .active(|s| s.opacity(0.85))
+        } else if tema.vidro {
+            base.bg(degrade_alpha(
+                160.0,
+                0xffffff,
+                if tema.escuro { 0x33 } else { 0xb3 },
+                tema.ambar,
+                0x26,
+            ))
+            .border_1()
+            .border_color(cor_alpha(0xffffff, if tema.escuro { 0x66 } else { 0xd9 }))
+            .text_color(rgb(tema.texto))
+            .relative()
+            .hover(|s| s.border_color(rgb(tema.ambar)).shadow_md())
+            .active(|s| s.opacity(0.85))
         } else {
             base.bg(rgb(tema.cartao2))
                 .border_1()
@@ -2048,6 +2568,20 @@ impl Farol {
                 .relative()
                 .hover(|s| s.shadow_lg().opacity(0.94))
                 .active(|s| s.opacity(0.85))
+        } else if tema.vidro {
+            base.bg(degrade_alpha(
+                160.0,
+                0xffffff,
+                if tema.escuro { 0x33 } else { 0xb3 },
+                tema.ambar,
+                0x26,
+            ))
+            .border_1()
+            .border_color(cor_alpha(0xffffff, if tema.escuro { 0x66 } else { 0xd9 }))
+            .text_color(rgb(tema.texto))
+            .relative()
+            .hover(|s| s.border_color(rgb(tema.ambar)).shadow_md())
+            .active(|s| s.opacity(0.85))
         } else {
             base.bg(rgb(tema.cartao2))
                 .border_1()
@@ -2069,21 +2603,45 @@ impl Farol {
 
     fn cartao(&self, filhos: Vec<AnyElement>) -> Div {
         let tema = self.tema();
-        div()
+        // Sólido: degradê azul noite. Vidro: translúcido com
+        // borda luminosa e linha de brilho no topo, sobre o
+        // fundo desfocado âmbar e azul do render.
+        let base = div()
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .bg(degrade(160.0, tema.cartao2, tema.cartao))
-            .border_1()
-            .border_color(rgb(tema.borda))
             .rounded(px(16.0))
             .shadow_lg()
             .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .relative()
-            .hover(|s| s.border_color(rgb(tema.borda_hover)).shadow_xl())
+            .relative();
+        let base = if tema.vidro {
+            base.bg(degrade_alpha(
+                160.0,
+                0xffffff,
+                if tema.escuro { 0x2e } else { 0xa6 },
+                tema.ambar,
+                if tema.escuro { 0x1f } else { 0x40 },
+            ))
+            .border_1()
+            .border_color(cor_alpha(0xffffff, if tema.escuro { 0x59 } else { 0xcc }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(18.0))
+                    .right(px(18.0))
+                    .h(px(1.0))
+                    .bg(cor_alpha(0xffffff, if tema.escuro { 0x99 } else { 0xff })),
+            )
+        } else {
+            base.bg(degrade(160.0, tema.cartao2, tema.cartao))
+                .border_1()
+                .border_color(rgb(tema.borda))
+        };
+        base.hover(|s| s.border_color(rgb(tema.borda_hover)).shadow_xl())
             .children(filhos)
     }
 
@@ -2178,22 +2736,17 @@ impl Farol {
         let entidade = cx.entity();
         let foco = self.focus.clone();
         let cursor: AnyElement = if ativo {
-            div()
-                .w(px(2.0))
-                .h(px(17.0))
-                .rounded_full()
-                .bg(rgb(tema.azul))
-                .with_animation(
-                    "cursor-campo",
-                    Animation::new(Duration::from_millis(1060))
-                        .repeat()
-                        .with_easing(ease_in_out),
-                    |el, delta| {
-                        let pulso = 1.0 - (2.0 * delta - 1.0).abs();
-                        el.opacity(0.15 + 0.85 * pulso)
-                    },
-                )
-                .into_any_element()
+            self.pulso_animado(
+                div()
+                    .w(px(2.0))
+                    .h(px(17.0))
+                    .rounded_full()
+                    .bg(rgb(tema.ambar)),
+                "cursor-campo",
+                1060,
+                0.15,
+                0.85,
+            )
         } else {
             div().into_any_element()
         };
@@ -2218,8 +2771,18 @@ impl Farol {
                     .overflow_hidden()
                     .rounded(px(12.0))
                     .border_1()
-                    .border_color(rgb(if ativo { tema.azul } else { tema.borda }))
-                    .bg(rgb(tema.campo))
+                    .border_color(rgb(if ativo { tema.ambar } else { tema.borda }))
+                    .bg(if tema.vidro {
+                        degrade_alpha(
+                            160.0,
+                            0xffffff,
+                            if tema.escuro { 0x26 } else { 0x99 },
+                            tema.azul,
+                            0x1a,
+                        )
+                    } else {
+                        degrade(160.0, tema.campo, tema.campo)
+                    })
                     .px(px(13.0))
                     .py(px(11.0))
                     .text_size(px(14.0))
@@ -2332,6 +2895,13 @@ impl Farol {
     fn icone_app(&mut self, app: &Value, titulo: &str, tamanho: f32) -> AnyElement {
         if let Some(url) = app["icon_url"].as_str() {
             if let Some(imagem) = self.icones.get(url).cloned() {
+                // Toque no cache limitado: usado agora sai por
+                // último.
+                if let Some(pos) = self.icones_ordem.iter().position(|u| u == url) {
+                    if let Some(u) = self.icones_ordem.remove(pos) {
+                        self.icones_ordem.push_back(u);
+                    }
+                }
                 return img(imagem)
                     .w(px(tamanho))
                     .h(px(tamanho))
@@ -2339,22 +2909,30 @@ impl Farol {
                     .shadow_md()
                     .into_any_element();
             }
-            if self.icones_pendentes.insert(url.to_string()) {
+            if !self.icones_falha.contains(url) && self.icones_pendentes.insert(url.to_string()) {
                 let url = url.to_string();
                 let tx = self.msg_tx.clone();
                 std::thread::spawn(move || {
-                    if let Ok(resp) = ureq::get(&url).call() {
+                    // Ícone de app é imagem pequena: teto de
+                    // 512 KB e prazo curto, falha vira letra de
+                    // reserva lembrada, sem pedir de novo. O
+                    // GPUI decodifica png, jpeg, webp, gif e
+                    // svg sozinho, sem dependência image.
+                    let agente = ureq::AgentBuilder::new()
+                        .timeout_connect(Duration::from_secs(3))
+                        .timeout_read(Duration::from_secs(5))
+                        .build();
+                    let bytes = agente.get(&url).call().ok().and_then(|resp| {
                         let mut bytes = Vec::new();
                         use std::io::Read;
-                        if resp
-                            .into_reader()
-                            .take(2_000_000)
+                        resp.into_reader()
+                            .take(512_001)
                             .read_to_end(&mut bytes)
-                            .is_ok()
-                        {
-                            let _ = tx.send(Mensagem::Icone(url, bytes));
-                        }
-                    }
+                            .ok()
+                            .filter(|_| bytes.len() <= 512_000)
+                            .map(|_| bytes)
+                    });
+                    let _ = tx.send(Mensagem::Icone(url, bytes));
                 });
             }
         }
@@ -2414,9 +2992,23 @@ impl Farol {
                     el.opacity(0.25 + 0.75 * delta).child(
                         div()
                             .h(px(104.0))
-                            .bg(degrade(160.0, tema.cartao2, tema.cartao))
+                            .bg(if tema.vidro {
+                                degrade_alpha(
+                                    160.0,
+                                    0xffffff,
+                                    if tema.escuro { 0x2e } else { 0xa6 },
+                                    tema.ambar,
+                                    0x1f,
+                                )
+                            } else {
+                                degrade(160.0, tema.cartao2, tema.cartao)
+                            })
                             .border_1()
-                            .border_color(rgb(tema.borda))
+                            .border_color(if tema.vidro {
+                                cor_alpha(0xffffff, if tema.escuro { 0x59 } else { 0xcc })
+                            } else {
+                                rgb(tema.borda)
+                            })
                             .rounded(px(15.0))
                             .shadow_lg()
                             .p(px(13.0))
@@ -2467,6 +3059,90 @@ impl Farol {
                             ),
                     )
                 },
+            )
+            .into_any_element()
+    }
+
+    /// Anel central grande do armazenamento, âmbar no sólido
+    /// e de vidro com brilho no liquid glass. Canvas com arco
+    /// em segmentos, centro com percentual e uso.
+    fn anel_armazenamento(&self, fracao: f32, percentual: String, detalhe: String) -> AnyElement {
+        let tema = self.tema();
+        let fracao = fracao.clamp(0.0, 1.0);
+        let cor_trilha = cor_alpha(0xffffff, if tema.escuro { 0x33 } else { 0x59 });
+        let cor_anel = if tema.vidro {
+            cor_alpha(tema.ambar, 0xd9)
+        } else {
+            rgb(tema.ambar)
+        };
+        div()
+            .relative()
+            .w(px(190.0))
+            .h(px(190.0))
+            .flex_none()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let centro_x =
+                            f32::from(bounds.origin.x) + f32::from(bounds.size.width) / 2.0;
+                        let centro_y =
+                            f32::from(bounds.origin.y) + f32::from(bounds.size.height) / 2.0;
+                        let raio = f32::from(bounds.size.width) / 2.0 - 12.0;
+                        let arco = |inicio: f32, fim: f32| {
+                            let mut builder = PathBuilder::stroke(px(15.0));
+                            let passos = 72;
+                            for i in 0..=passos {
+                                let t = inicio + (fim - inicio) * i as f32 / passos as f32;
+                                let angulo =
+                                    -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU;
+                                let ponto = point(
+                                    px(centro_x + raio * angulo.cos()),
+                                    px(centro_y + raio * angulo.sin()),
+                                );
+                                if i == 0 {
+                                    builder.move_to(ponto);
+                                } else {
+                                    builder.line_to(ponto);
+                                }
+                            }
+                            builder.build()
+                        };
+                        if let Ok(caminho) = arco(0.0, 1.0) {
+                            window.paint_path(caminho, cor_trilha);
+                        }
+                        if fracao > 0.0 {
+                            if let Ok(caminho) = arco(0.0, fracao) {
+                                window.paint_path(caminho, cor_anel);
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(34.0))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(rgb(tema.texto))
+                            .child(percentual),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(tema.suave))
+                            .child(detalhe),
+                    ),
             )
             .into_any_element()
     }
@@ -2555,7 +3231,7 @@ impl Farol {
 
     fn tela_painel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tema = self.tema();
-        let Some(dash) = self.dashboard.clone() else {
+        let Some(dash) = self.dashboard.as_ref() else {
             return self.entrada(
                 "painel-carregando",
                 0,
@@ -2563,16 +3239,64 @@ impl Farol {
                 self.cartao(vec![self.texto_suave(self.t(Chave::CarregandoPainel), 14.0)]),
             );
         };
-        let cpu = texto_numero(&dash, "cpu_percent").map(|v| v as f32);
-        let mem_usado = texto_numero(&dash, "mem_used_bytes");
-        let mem_total = texto_numero(&dash, "mem_total_bytes");
+        let cpu = texto_numero(dash, "cpu_percent").map(|v| v as f32);
+        let mem_usado = texto_numero(dash, "mem_used_bytes");
+        let mem_total = texto_numero(dash, "mem_total_bytes");
         let mem_pct = match (mem_usado, mem_total) {
             (Some(u), Some(t)) if t > 0.0 => Some((u / t * 100.0) as f32),
             _ => None,
         };
-        let temp = texto_numero(&dash, "temp_celsius").map(|v| v as f32);
-        let down = texto_numero(&dash, "net_down_bps").unwrap_or(0.0) / 1_000_000.0;
-        let up = texto_numero(&dash, "net_up_bps").unwrap_or(0.0) / 1_000_000.0;
+        let temp = texto_numero(dash, "temp_celsius").map(|v| v as f32);
+        let down = texto_numero(dash, "net_down_bps").unwrap_or(0.0) / 1_000_000.0;
+        let up = texto_numero(dash, "net_up_bps").unwrap_or(0.0) / 1_000_000.0;
+        // Anel central grande do armazenamento principal, com
+        // a rede embaixo para não perder o dado que o quarto
+        // medidor mostrava. Os três cartões são CPU, memória
+        // e temperatura, nos dois modos com a mesma estrutura.
+        let disks = dash["disks"].as_array().cloned().unwrap_or_default();
+        let principal = disks.first();
+        let usado_principal = principal.and_then(|d| texto_numero(d, "used_bytes"));
+        let total_principal = principal.and_then(|d| texto_numero(d, "total_bytes"));
+        let fracao_principal = match (usado_principal, total_principal) {
+            (Some(u), Some(t)) if t > 0.0 => (u / t) as f32,
+            _ => 0.0,
+        };
+        let cartao_anel = self.entrada(
+            "painel-anel",
+            0,
+            700,
+            self.cartao(vec![div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.0))
+                .child(self.texto_forte(self.t(Chave::Armazenamento), 15.0))
+                .child(self.anel_armazenamento(
+                    fracao_principal,
+                    if total_principal.is_some() {
+                        format!("{:.0}%", fracao_principal * 100.0)
+                    } else {
+                        self.t(Chave::SemDados).into()
+                    },
+                    self.tf(
+                        Chave::De,
+                        &[
+                            &gb(usado_principal, self.idioma()),
+                            &gb(total_principal, self.idioma()),
+                        ],
+                    ),
+                ))
+                .child(self.texto_suave(
+                    format!(
+                        "{} {down:.0} Mb/s · {}",
+                        self.t(Chave::Rede),
+                        self.tf(Chave::Sobe, &[&format!("{up:.0}")])
+                    ),
+                    12.0,
+                ))
+                .into_any_element()]),
+        );
         let medidores = div()
             .flex()
             .gap(px(11.0))
@@ -2607,65 +3331,88 @@ impl Farol {
                 },
                 temp.map(|v| v / 100.0),
             ))
-            .child(self.medidor(
-                3,
-                self.t(Chave::Rede),
-                Some(down as f32),
-                "",
-                self.tf(Chave::Sobe, &[&format!("{up:.0}")]),
-                Some((down / 100.0).min(1.0) as f32),
-            ))
             .into_any_element();
 
-        let apps = self.apps.clone();
-        let rodando: Vec<Value> = apps
+        let rodando: Vec<(String, Option<String>)> = self
+            .apps
             .iter()
             .filter(|a| a["running"] == true)
-            .take(5)
-            .cloned()
+            .take(8)
+            .map(|a| {
+                (
+                    a["title"].as_str().unwrap_or("App").to_string(),
+                    a["web_url"].as_str().map(str::to_string),
+                )
+            })
             .collect();
-        let mut linhas: Vec<AnyElement> = vec![self.texto_forte(self.t(Chave::AppsRodando), 15.0)];
-        if rodando.is_empty() {
-            linhas.push(self.texto_suave(self.t(Chave::NenhumAppRodando), 13.0));
-        }
-        for (i, app) in rodando.iter().enumerate() {
-            let titulo = app["title"].as_str().unwrap_or("App").to_string();
-            let url = app["web_url"].as_str().map(str::to_string);
-            let mut linha = div()
-                .w_full()
+        // Rodando agora em cápsulas, clicáveis quando o app
+        // tem endereço web.
+        let mut capsulas: Vec<AnyElement> = Vec::new();
+        for (i, (titulo, url)) in rodando.iter().enumerate() {
+            let url = url.clone();
+            let capsula = div()
+                .id(SharedString::from(format!("rodando-{i}")))
                 .flex()
                 .items_center()
-                .justify_between()
-                .rounded(px(9.0))
-                .px(px(7.0))
+                .gap(px(7.0))
+                .rounded_full()
+                .border_1()
+                .border_color(if tema.vidro {
+                    cor_alpha(0xffffff, if tema.escuro { 0x59 } else { 0xcc })
+                } else {
+                    rgb(tema.borda)
+                })
+                .bg(if tema.vidro {
+                    degrade_alpha(
+                        160.0,
+                        0xffffff,
+                        if tema.escuro { 0x2e } else { 0xa6 },
+                        tema.ambar,
+                        0x26,
+                    )
+                } else {
+                    degrade(160.0, tema.cartao2, tema.cartao)
+                })
+                .shadow_md()
+                .px(px(12.0))
                 .py(px(7.0))
-                .hover(|s| s.bg(rgb(tema.hover)).shadow_md())
+                .child(self.ponto_estado(true))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(self.ponto_estado(true))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .text_color(rgb(tema.texto))
-                                .child(truncar(&titulo, 24)),
-                        ),
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(tema.texto))
+                        .child(truncar(titulo, 24)),
                 );
-            if let Some(url) = url {
-                linha = linha.child(self.botao_pequeno(
-                    cx,
-                    SharedString::from(format!("painel-abrir-{i}")),
-                    self.t(Chave::Abrir),
-                    false,
-                    Acao::AbrirUrl(url),
-                ));
-            }
-            if i + 1 < rodando.len() {
-                linha = linha.border_b_1().border_color(rgb(tema.borda));
-            }
-            linhas.push(self.entrada("painel-app", i as u64, 900 + i as u64 * 110, linha));
+            let capsula = match url {
+                Some(url) => capsula
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgb(tema.ambar)).shadow_lg())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.executar(Acao::AbrirUrl(url.clone()), cx)
+                    }))
+                    .into_any_element(),
+                None => capsula.into_any_element(),
+            };
+            capsulas.push(self.entrada("painel-app", i as u64, 900 + i as u64 * 110, {
+                let mut d = div();
+                d = d.child(capsula);
+                d
+            }));
+        }
+        let mut linhas: Vec<AnyElement> = vec![self.texto_forte(self.t(Chave::RodandoAgora), 15.0)];
+        if rodando.is_empty() {
+            linhas.push(self.texto_suave(self.t(Chave::NenhumAppRodando), 13.0));
+        } else {
+            linhas.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .children(capsulas)
+                    .into_any_element(),
+            );
         }
         let cartao_apps = self.entrada(
             "painel-apps",
@@ -2674,7 +3421,6 @@ impl Farol {
             div().flex_1().min_w_0().child(self.cartao(linhas)),
         );
 
-        let disks = dash["disks"].as_array().cloned().unwrap_or_default();
         let mut disco_filhos: Vec<AnyElement> = vec![
             self.texto_forte(self.t(Chave::Armazenamento), 15.0),
             self.texto_suave(
@@ -2736,9 +3482,23 @@ impl Farol {
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .bg(degrade(140.0, tema.azul_claro, tema.cartao))
+                    .bg(if tema.vidro {
+                        degrade_alpha(
+                            140.0,
+                            0xffffff,
+                            if tema.escuro { 0x2e } else { 0xa6 },
+                            tema.azul,
+                            0x26,
+                        )
+                    } else {
+                        degrade(140.0, tema.azul_claro, tema.cartao)
+                    })
                     .border_1()
-                    .border_color(rgb(tema.borda))
+                    .border_color(if tema.vidro {
+                        cor_alpha(0xffffff, if tema.escuro { 0x59 } else { 0xcc })
+                    } else {
+                        rgb(tema.borda)
+                    })
                     .rounded(px(16.0))
                     .shadow_lg()
                     .p(px(16.0))
@@ -2752,6 +3512,7 @@ impl Farol {
         );
 
         let mut filhos: Vec<AnyElement> = vec![
+            cartao_anel,
             medidores,
             div()
                 .flex()
@@ -2795,14 +3556,33 @@ impl Farol {
                 0,
                 600,
                 self.cartao(vec![
-                    self.texto_forte(
-                        if acao == "restart" {
-                            self.t(Chave::ConfirmarReiniciar)
-                        } else {
-                            self.t(Chave::ConfirmarDesligar)
-                        },
-                        14.0,
-                    ),
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.texto_forte(
+                                    if acao == "restart" {
+                                        self.t(Chave::ConfirmarReiniciar)
+                                    } else {
+                                        self.t(Chave::ConfirmarDesligar)
+                                    },
+                                    14.0,
+                                )),
+                        )
+                        .child(self.botao_pequeno(
+                            cx,
+                            "confirmar-energia-fechar".into(),
+                            format!("× {}", self.t(Chave::Fechar)),
+                            false,
+                            Acao::CancelarEnergia,
+                        ))
+                        .into_any_element(),
                     div()
                         .flex()
                         .flex_wrap()
@@ -2930,6 +3710,20 @@ impl Farol {
             filhos.push(self.entrada("apps-cartao", 0, 800, self.cartao(linhas)));
         }
         if !self.logs.is_empty() {
+            filhos.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(self.botao_pequeno(
+                        cx,
+                        "apps-logs-fechar".into(),
+                        format!("× {}", self.t(Chave::Fechar)),
+                        false,
+                        Acao::FecharLogs,
+                    ))
+                    .into_any_element(),
+            );
             filhos.push(
                 self.entrada(
                     "apps-logs",
@@ -3522,8 +4316,44 @@ impl Farol {
             )
             .child(div().flex().gap(px(7.0)).children(botoes_idioma))
             .into_any_element();
+        let seletor_modo = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .rounded(px(12.0))
+            .px(px(10.0))
+            .py(px(9.0))
+            .child(
+                div()
+                    .text_size(px(14.0))
+                    .text_color(rgb(tema.texto))
+                    .child(self.t(Chave::Aparencia)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(7.0))
+                    .child(self.botao_pequeno(
+                        cx,
+                        "modo-solido".into(),
+                        self.t(Chave::ModoSolido),
+                        self.modo_ui == ModoUi::Solido,
+                        Acao::ModoUi(ModoUi::Solido),
+                    ))
+                    .child(self.botao_pequeno(
+                        cx,
+                        "modo-vidro".into(),
+                        self.t(Chave::ModoVidro),
+                        self.modo_ui == ModoUi::Vidro,
+                        Acao::ModoUi(ModoUi::Vidro),
+                    )),
+            )
+            .into_any_element();
         let mut geral: Vec<AnyElement> = vec![
             seletor_idioma,
+            seletor_modo,
             self.interruptor(cx, "escuro", self.t(Chave::TemaEscuro), self.escuro),
             self.interruptor(
                 cx,
@@ -3581,6 +4411,8 @@ impl Farol {
                         "baixar-instalador".into(),
                         if self.baixando_atualizacao {
                             self.t(Chave::BaixandoInstaladorBotao)
+                        } else if self.atualizacao_falhou {
+                            self.t(Chave::TentarBaixarDeNovo)
                         } else {
                             self.t(Chave::BaixarInstalador)
                         },
@@ -3590,6 +4422,12 @@ impl Farol {
                     ))
                     .into_any_element(),
             );
+            if let Some(pct) = self.progresso_atualizacao {
+                geral.push(self.barra_animada(90, pct as f32 / 100.0, 8.0));
+                geral.push(
+                    self.texto_suave(self.tf(Chave::BaixandoProgresso, &[&pct.to_string()]), 12.0),
+                );
+            }
             geral.push(self.texto_suave(self.t(Chave::InstaladorDescricao), 12.0));
         }
         geral.push(self.texto_suave(self.tf(Chave::VersaoInfo, &[farol_core::VERSION]), 12.0));
@@ -3626,19 +4464,30 @@ impl Farol {
     fn item_menu(&self, cx: &mut Context<Self>, tela: Tela, rotulo: &'static str) -> AnyElement {
         let tema = self.tema();
         let ativo = self.tela == tela;
+        // Cápsula nos dois modos, de vidro no liquid glass.
         let base = div()
             .id(SharedString::from(format!("menu-{}", tela.indice())))
             .w_full()
-            .rounded(px(11.0))
-            .px(px(12.0))
-            .py(px(10.0))
+            .rounded_full()
+            .px(px(14.0))
+            .py(px(9.0))
             .text_size(px(14.0))
             .child(rotulo);
         let estilizado = if ativo {
-            base.bg(degrade(90.0, tema.azul_claro, tema.cartao))
-                .shadow_md()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(tema.texto))
+            base.bg(if tema.vidro {
+                degrade_alpha(90.0, tema.ambar, 0x59, tema.azul, 0x59)
+            } else {
+                degrade(90.0, tema.azul_claro, tema.cartao)
+            })
+            .border_1()
+            .border_color(if tema.vidro {
+                cor_alpha(0xffffff, if tema.escuro { 0x80 } else { 0xd9 })
+            } else {
+                rgb(tema.borda)
+            })
+            .shadow_md()
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(tema.texto))
         } else {
             base.text_color(rgb(tema.suave)).hover(|s| {
                 s.bg(rgb(tema.hover))
@@ -3646,7 +4495,7 @@ impl Farol {
                     .shadow_md()
             })
         };
-        if self.conectado {
+        if self.conectado || tela == Tela::Ajustes {
             estilizado
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| this.executar(Acao::Navegar(tela), cx)))
@@ -3739,21 +4588,17 @@ impl Render for Farol {
                     .items_center()
                     .gap(px(7.0))
                     .child(
-                        div()
-                            .w(px(8.0))
-                            .h(px(8.0))
-                            .rounded_full()
-                            .bg(rgb(tema.verde))
-                            .with_animation(
-                                "selo-pulso",
-                                Animation::new(Duration::from_millis(1600))
-                                    .repeat()
-                                    .with_easing(ease_in_out),
-                                |el, delta| {
-                                    let pulso = 1.0 - (2.0 * delta - 1.0).abs();
-                                    el.opacity(0.35 + 0.65 * pulso)
-                                },
-                            ),
+                        self.pulso_animado(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(rgb(tema.verde)),
+                            "selo-pulso",
+                            1600,
+                            0.35,
+                            0.65,
+                        ),
                     )
                     .child(
                         div()
@@ -3800,21 +4645,17 @@ impl Render for Farol {
                     .gap(px(9.0))
                     .when(!self.ocupado, |el| el.opacity(0.0))
                     .child(
-                        div()
-                            .w(px(10.0))
-                            .h(px(10.0))
-                            .rounded_full()
-                            .bg(rgb(tema.azul))
-                            .with_animation(
-                                "ocupado-pulso",
-                                Animation::new(Duration::from_millis(900))
-                                    .repeat()
-                                    .with_easing(ease_in_out),
-                                |el, delta| {
-                                    let pulso = 1.0 - (2.0 * delta - 1.0).abs();
-                                    el.opacity(0.25 + 0.75 * pulso)
-                                },
-                            ),
+                        self.pulso_animado(
+                            div()
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .rounded_full()
+                                .bg(rgb(tema.ambar)),
+                            "ocupado-pulso",
+                            900,
+                            0.25,
+                            0.75,
+                        ),
                     )
                     .child(self.texto_suave(self.t(Chave::FalandoServidor), 12.0))
                     .into_any_element(),
@@ -3843,7 +4684,6 @@ impl Render for Farol {
                     return;
                 }
                 this.tela = Tela::Arquivos;
-                this.geracao += 1;
                 let idioma = this.idioma();
                 for caminho in caminhos.paths() {
                     let caminho = caminho.clone();
@@ -3881,7 +4721,20 @@ impl Render for Farol {
             .flex()
             .size_full()
             .overflow_hidden()
-            .bg(degrade(180.0, tema.fundo2, tema.fundo))
+            .bg(if tema.vidro {
+                // Fundo desfocado simulado: degradê âmbar e
+                // azul translúcido sobre o azul noite, com os
+                // brilhos grandes atrás dos cartões de vidro.
+                degrade_alpha(
+                    150.0,
+                    tema.ambar,
+                    if tema.escuro { 0x73 } else { 0x8c },
+                    tema.azul,
+                    if tema.escuro { 0x99 } else { 0x73 },
+                )
+            } else {
+                degrade(180.0, tema.fundo2, tema.fundo)
+            })
             .font_family("Segoe UI")
             .child(
                 div()
@@ -3891,7 +4744,23 @@ impl Render for Farol {
                     .flex_col()
                     .gap(px(6.0))
                     .p(px(16.0))
-                    .bg(degrade(180.0, tema.rail, tema.rail2))
+                    .bg(if tema.vidro {
+                        degrade_alpha(
+                            180.0,
+                            0xffffff,
+                            if tema.escuro { 0x26 } else { 0x80 },
+                            tema.ambar,
+                            0x1a,
+                        )
+                    } else {
+                        degrade(180.0, tema.rail, tema.rail2)
+                    })
+                    .border_r_1()
+                    .border_color(if tema.vidro {
+                        cor_alpha(0xffffff, if tema.escuro { 0x40 } else { 0x99 })
+                    } else {
+                        rgb(tema.borda)
+                    })
                     .shadow_xl()
                     .child(
                         div()
@@ -3931,10 +4800,15 @@ impl Render for Farol {
                                     ),
                             ),
                     )
-                    .child(self.item_menu(cx, Tela::Painel, self.t(Chave::Painel)))
-                    .child(self.item_menu(cx, Tela::Apps, self.t(Chave::Apps)))
-                    .child(self.item_menu(cx, Tela::Arquivos, self.t(Chave::Arquivos)))
-                    .child(self.item_menu(cx, Tela::Atalhos, self.t(Chave::Atalhos)))
+                    // Menu inteligente: desconectado só
+                    // Ajustes aparece, conectado o menu
+                    // inteiro volta.
+                    .when(self.conectado, |el| {
+                        el.child(self.item_menu(cx, Tela::Painel, self.t(Chave::Painel)))
+                            .child(self.item_menu(cx, Tela::Apps, self.t(Chave::Apps)))
+                            .child(self.item_menu(cx, Tela::Arquivos, self.t(Chave::Arquivos)))
+                            .child(self.item_menu(cx, Tela::Atalhos, self.t(Chave::Atalhos)))
+                    })
                     .child(self.item_menu(cx, Tela::Ajustes, self.t(Chave::Ajustes)))
                     .child(div().flex_1())
                     .child(
@@ -3983,24 +4857,24 @@ impl Render for Farol {
                     .overflow_hidden()
                     .relative()
                     .child(
-                        div()
-                            .absolute()
-                            .top(px(-150.0))
-                            .right(px(-90.0))
-                            .w(px(460.0))
-                            .h(px(300.0))
-                            .rounded_full()
-                            .bg(rgb(tema.brilho))
-                            .with_animation(
-                                "brilho-topo",
-                                Animation::new(Duration::from_millis(3600))
-                                    .repeat()
-                                    .with_easing(ease_in_out),
-                                |el, delta| {
-                                    let pulso = 1.0 - (2.0 * delta - 1.0).abs();
-                                    el.opacity(0.24 + 0.30 * pulso)
-                                },
-                            ),
+                        self.pulso_animado(
+                            div()
+                                .absolute()
+                                .top(px(-150.0))
+                                .right(px(-90.0))
+                                .w(px(460.0))
+                                .h(px(300.0))
+                                .rounded_full()
+                                .bg(if tema.vidro {
+                                    cor_alpha(tema.ambar, 0x99)
+                                } else {
+                                    rgb(tema.brilho)
+                                }),
+                            "brilho-topo",
+                            3600,
+                            0.24,
+                            0.30,
+                        ),
                     )
                     .child(
                         div()
@@ -4179,6 +5053,7 @@ pub fn executar() {
     if restaurar_instancia_existente() {
         return;
     }
+    criar_evento_mostrar();
     // Sem DirectComposition: com WS_EX_NOREDIRECTIONBITMAP a
     // superfície do GPUI nasce no tamanho padrão do Windows,
     // maior que a janela, e fica uma moldura transparente com
@@ -4223,12 +5098,13 @@ pub fn executar() {
             },
             |window, cx| {
                 let entidade = cx.new(|cx| Farol::novo(cx, minimizado));
-                let (sair, fechar_bandeja, hwnd) = {
+                let (sair, fechar_bandeja, hwnd, deseja_visivel) = {
                     let farol = entidade.read(cx);
                     (
                         Arc::clone(&farol.sair_de_verdade),
                         Arc::clone(&farol.fechar_bandeja_flag),
                         Arc::clone(&farol.hwnd),
+                        Arc::clone(&farol.deseja_visivel),
                     )
                 };
                 // Fechar no X vai para a bandeja de verdade:
@@ -4254,6 +5130,7 @@ pub fn executar() {
                         // que deixar o X morto para sempre.
                         return true;
                     }
+                    deseja_visivel.store(false, Ordering::SeqCst);
                     ajustar_barra_tarefas(hwnd, false);
                     esconder_janela(hwnd);
                     false
@@ -4266,21 +5143,20 @@ pub fn executar() {
         );
         if let Ok(handle) = janela {
             let _ = handle.update(cx, |farol, window, cx| {
-                farol.pulso(window, cx);
+                let _ = farol.pulso(window, cx);
             });
             // Relógio da interface: respostas do núcleo, bandeja
             // e minimizar da abertura. O pulso só pede redesenho
             // quando algo mudou, então parado ele não treme a
             // tela nem gasta quadro à toa.
-            cx.spawn(async move |cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-                if handle
-                    .update(cx, |farol, window, cx| farol.pulso(window, cx))
-                    .is_err()
-                {
-                    break;
+            cx.spawn(async move |cx| {
+                let mut intervalo = Duration::from_millis(50);
+                loop {
+                    cx.background_executor().timer(intervalo).await;
+                    match handle.update(cx, |farol, window, cx| farol.pulso(window, cx)) {
+                        Ok(proximo) => intervalo = proximo,
+                        Err(_) => break,
+                    }
                 }
             })
             .detach();

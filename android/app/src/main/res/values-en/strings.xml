@@ -5,7 +5,6 @@
 <resources>
     <string name="app_name">Farol</string>
     <string name="cabecalho_subtitulo">Independent client for your server</string>
-    <string name="tema">Theme</string>
     <string name="nav_painel">Dashboard</string>
     <string name="nav_apps">Apps</string>
     <string name="nav_arquivos">Files</string>
@@ -135,8 +134,6 @@
     <string name="por_que_atalhos">Why shortcuts?</string>
     <string name="atalhos_explicacao">The address changes between home and Tailscale. The app knows which one is active and opens each service at the right address.</string>
     <string name="ajustes_subtitulo">Theme, connection and notices</string>
-    <string name="tema_descricao">Light, dark or follow the phone</string>
-    <string name="alternar">Toggle</string>
     <string name="idioma_titulo">Language</string>
     <string name="idioma_descricao">Follow the system or choose manually</string>
     <string name="idioma_sistema">System</string>
@@ -218,4 +215,15 @@
     <string name="nucleo_erro_sem_compartilhamento">Enter the share name.</string>
     <string name="nucleo_erro_comando_desconhecido">Unknown command: %1$s</string>
     <string name="nucleo_erro_entre_primeiro">Sign in to the server first.</string>
+    <string name="aparencia">Appearance</string>
+    <string name="aparencia_descricao">Solid night blue or liquid glass, applied right away</string>
+    <string name="aparencia_solida">Solid</string>
+    <string name="aparencia_vidro">Liquid glass</string>
+    <string name="aparencia_aplicada">Appearance applied.</string>
+    <string name="armazenamento">Storage</string>
+    <string name="armazenamento_detalhe">%1$s of %2$s</string>
+    <string name="rodando_agora">Running now</string>
+    <string name="nenhum_app_rodando">No apps running right now.</string>
+    <string name="fechar">Close</string>
+    <string name="temperatura_curta">Temp.</string>
 </resources>

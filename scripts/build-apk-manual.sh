@@ -2,13 +2,22 @@
 # Monta o APK sem Gradle, para ambientes onde o daemon do Gradle
 # não completa a conversa. Requer SDK 34, JDK 17, NDK, cargo-ndk e
 # os jars do Kotlin indicados nas variáveis abaixo.
+#
+# Uso: ./scripts/build-apk-manual.sh [versao] [codigo]
+# Sem argumentos, monta a 2.0.0 com código 20000.
+#
+# Com FAROL_R8=1, o dex sai pelo R8 com redução e ofuscação,
+# usando as regras de scripts/farol.pro, que guardam a ponte JNI
+# chamada pelo nome a partir do Rust. Sem a variável, o caminho
+# continua o D8 de sempre, sem redução. O R8 da build manual é
+# opcional até ser conferido em aparelho real.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SDK="${ANDROID_HOME:?defina ANDROID_HOME}"
 JDK="${JAVA_HOME:?defina JAVA_HOME}"
 CACHE="${KOTLIN_CACHE:?defina KOTLIN_CACHE com os jars do Kotlin}"
-VERSAO="${1:-0.2.0}"
-CODIGO="${2:-2}"
+VERSAO="${1:-2.0.0}"
+CODIGO="${2:-20000}"
 BT="$SDK/build-tools/34.0.0"
 KC=$(find "$CACHE" -name "kotlin-compiler-embeddable-2.0.20.jar" | head -1)
 KS=$(find "$CACHE" -name "kotlin-stdlib-2.0.20.jar" | head -1)
@@ -18,6 +27,7 @@ CO=$(find "$CACHE" -name "kotlinx-coroutines-core-jvm-*.jar" | head -1)
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p farol-android
 WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/classes" "$WORK/dex" "$WORK/res" "$WORK/gen"
 sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.farol">|' android/app/src/main/AndroidManifest.xml > "$WORK/AndroidManifest.xml"
 "$BT/aapt2" compile --dir android/app/src/main/res -o "$WORK/res/res.zip"
@@ -25,10 +35,15 @@ sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<ma
 # idiomas, que o Kotlin usa via R.string. Sem isso, a build
 # manual não compila a interface traduzida.
 "$BT/aapt2" link -o "$WORK/base.apk" -I "$SDK/platforms/android-34/android.jar" --manifest "$WORK/AndroidManifest.xml" --min-sdk-version 26 --target-sdk-version 34 --version-code "$CODIGO" --version-name "$VERSAO" --java "$WORK/gen" "$WORK/res/res.zip"
-"$JDK/bin/javac" -encoding UTF-8 -cp "$SDK/platforms/android-34/android.jar" -d "$WORK/classes" "$WORK"/gen/app/farol/*.java
+"$JDK/bin/javac" -encoding UTF-8 -source 17 -target 17 -cp "$SDK/platforms/android-34/android.jar" -d "$WORK/classes" "$WORK"/gen/app/farol/*.java
 "$JDK/bin/java" -cp "$KC:$KS:$TR:$AN:$CO" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -classpath "$SDK/platforms/android-34/android.jar:$KS:$WORK/classes" -d "$WORK/classes" android/app/src/main/java/app/farol/*.kt
 (cd "$WORK/classes" && zip -qr "$WORK/classes.jar" .)
-"$JDK/bin/java" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --lib "$SDK/platforms/android-34/android.jar" --min-api 26 --output "$WORK/dex" "$WORK/classes.jar" "$KS"
+if [ "${FAROL_R8:-0}" = "1" ]; then
+  echo "Dex pelo R8, com a guarda JNI de scripts/farol.pro"
+  "$JDK/bin/java" -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release --lib "$SDK/platforms/android-34/android.jar" --min-api 26 --pg-conf scripts/farol.pro --output "$WORK/dex" "$WORK/classes.jar" "$KS"
+else
+  "$JDK/bin/java" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --lib "$SDK/platforms/android-34/android.jar" --min-api 26 --output "$WORK/dex" "$WORK/classes.jar" "$KS"
+fi
 cp "$WORK/base.apk" "$WORK/unsigned.apk"
 (cd "$WORK/dex" && zip -q "$WORK/unsigned.apk" classes.dex)
 mkdir -p "$WORK/lib/arm64-v8a"
@@ -58,3 +73,10 @@ fi
 rm -f dist/*.idsig
 "$BT/apksigner" verify "$SAIDA"
 echo "APK pronto: $SAIDA"
+# Zip final para entregar o APK sem arquivo solto. O APK continua
+# em dist com o nome dele, para a release e para a atualizacao.
+ZIP="dist/farol-$VERSAO-android.zip"
+rm -f "$ZIP"
+zip -qj "$ZIP" "$SAIDA"
+zip -Tq "$ZIP"
+echo "Zip pronto: $ZIP"

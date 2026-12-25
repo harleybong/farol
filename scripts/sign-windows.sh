@@ -3,9 +3,29 @@
 # autoassinado local, guardado em .tools, fora do Git.
 # Certificado autoassinado não tira o aviso do SmartScreen para
 # outras pessoas. Só certificado de autoridade reconhecida tira.
+#
+# Uso: ./scripts/sign-windows.sh [versao]
+# Sem argumento, assina a 2.0.0. Espera o executável já compilado
+# em dist/farol-<versao>-windows.exe, monta o instalador com o
+# makensis passando a mesma versão, assina os dois e fecha o zip
+# final em dist/farol-<versao>-windows.zip, para entregar sem
+# executável solto.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSAO="${1:-0.2.15}"
+VERSAO="${1:-2.0.0}"
+EXE="dist/farol-$VERSAO-windows.exe"
+INSTALADOR="dist/farol-$VERSAO-windows-instalador.exe"
+ZIP="dist/farol-$VERSAO-windows.zip"
+if [ ! -f "$EXE" ]; then
+  echo "Falta $EXE. Compile o Windows antes de assinar." >&2
+  exit 1
+fi
+for ferramenta in osslsigncode makensis zip; do
+  if ! command -v "$ferramenta" >/dev/null 2>&1; then
+    echo "Falta a ferramenta $ferramenta no PATH." >&2
+    exit 1
+  fi
+done
 CERT="${FAROL_WINDOWS_CERT:-.tools/farol-windows.pfx}"
 SENHA_ARQUIVO="${FAROL_WINDOWS_CERT_PASS_FILE:-.tools/farol-windows.pass}"
 CERT_PEM="${FAROL_WINDOWS_CERT_PEM:-.tools/farol-windows-cert.pem}"
@@ -41,6 +61,10 @@ assinar() {
   osslsigncode verify -CAfile "$CERT_PEM" -in "$arquivo" >/dev/null
   echo "Assinado e verificado: $arquivo"
 }
-assinar "dist/farol-$VERSAO-windows.exe"
-makensis -V2 installer/farol.nsi
-assinar "dist/farol-$VERSAO-windows-instalador.exe"
+assinar "$EXE"
+makensis -V2 -DVERSION="$VERSAO" installer/farol.nsi
+assinar "$INSTALADOR"
+rm -f "$ZIP"
+zip -qj "$ZIP" "$EXE" "$INSTALADOR"
+zip -Tq "$ZIP"
+echo "Zip pronto: $ZIP"

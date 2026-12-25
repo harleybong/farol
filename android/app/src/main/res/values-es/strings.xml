@@ -5,7 +5,6 @@
 <resources>
     <string name="app_name">Farol</string>
     <string name="cabecalho_subtitulo">Cliente independiente para tu servidor</string>
-    <string name="tema">Tema</string>
     <string name="nav_painel">Panel</string>
     <string name="nav_apps">Apps</string>
     <string name="nav_arquivos">Archivos</string>
@@ -135,8 +134,6 @@
     <string name="por_que_atalhos">¿Por qué atajos?</string>
     <string name="atalhos_explicacao">La dirección cambia entre casa y Tailscale. La app sabe cuál está activa y abre cada servicio en la dirección correcta.</string>
     <string name="ajustes_subtitulo">Tema, conexión y avisos</string>
-    <string name="tema_descricao">Claro, oscuro o seguir el celular</string>
-    <string name="alternar">Alternar</string>
     <string name="idioma_titulo">Idioma</string>
     <string name="idioma_descricao">Seguir el sistema o elegir manualmente</string>
     <string name="idioma_sistema">Sistema</string>
@@ -218,4 +215,15 @@
     <string name="nucleo_erro_sem_compartilhamento">Indica el nombre del recurso compartido.</string>
     <string name="nucleo_erro_comando_desconhecido">Comando desconocido: %1$s</string>
     <string name="nucleo_erro_entre_primeiro">Entra primero en el servidor.</string>
+    <string name="aparencia">Apariencia</string>
+    <string name="aparencia_descricao">Sólido azul noche o liquid glass, aplicado al instante</string>
+    <string name="aparencia_solida">Sólido</string>
+    <string name="aparencia_vidro">Liquid glass</string>
+    <string name="aparencia_aplicada">Apariencia aplicada.</string>
+    <string name="armazenamento">Almacenamiento</string>
+    <string name="armazenamento_detalhe">%1$s de %2$s</string>
+    <string name="rodando_agora">En ejecución ahora</string>
+    <string name="nenhum_app_rodando">Ninguna app en ejecución ahora.</string>
+    <string name="fechar">Cerrar</string>
+    <string name="temperatura_curta">Temp.</string>
 </resources>
