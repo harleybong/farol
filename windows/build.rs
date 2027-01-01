@@ -12,6 +12,11 @@ fn main() {
         // Windows carrega a versão 5 e o programa nem abre.
         res.set_manifest_file("manifest.xml");
         res.set("ProductName", "Farol");
+        // Versão do pacote no recurso do executável, da mesma
+        // fonte do núcleo, para nunca divergir da tela Sobre.
+        let versao = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+        res.set("FileVersion", &versao);
+        res.set("ProductVersion", &versao);
         res.set("FileDescription", "Cliente independente para ZimaOS");
         if let Err(e) = res.compile() {
             // Sem ícone ou sem manifesto o app não abre no PC do

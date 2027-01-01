@@ -129,6 +129,9 @@ object BackupFotos {
     private const val CHAVE_CURSOR_ID = "backup_cursor_id"
     private const val CHAVE_TETO_DATA = "backup_teto_data"
     private const val CHAVE_TETO_ID = "backup_teto_id"
+    const val CHAVE_ULTIMA_FOTO = "backup_ultima_foto"
+    const val CHAVE_ULTIMA_FOTO_HORA = "backup_ultima_foto_hora"
+    const val CHAVE_ULTIMO_SUCESSO = "backup_ultimo_sucesso"
     private const val LIMITE_VARREDURA = 5000
     private const val LOTE_GRAVACAO = 10
     private const val TETO_REGISTROS = 10000
@@ -186,6 +189,7 @@ object BackupFotos {
         var falhas = 0
         var ultimoErro = ""
         var continua = false
+        var ultimaFotoEnviada = ""
         var consultas = 0
         var linhasVistas = 0
         var gravacoes = 0
@@ -475,6 +479,7 @@ object BackupFotos {
                     jaEnviadas[foto.id] = foto.data
                     novaTentativa.remove(foto.id)
                     enviadas++
+                    ultimaFotoEnviada = foto.nome
                 } catch (e: Exception) {
                     falhas++
                     ultimoErro = e.message ?: ctx.getString(R.string.erro_desconhecido)
@@ -520,6 +525,19 @@ object BackupFotos {
                 "gravacoes=$gravacoes enviadas=$enviadas " +
                 "puladas=$puladas falhas=$falhas continua=$continua"
         )
+        // Última foto e último sucesso guardados no aparelho,
+        // para os Ajustes mostrarem e avisarem atraso sem
+        // depender de notificação.
+        val agora = System.currentTimeMillis()
+        val editor = prefs.edit()
+        if (ultimaFotoEnviada.isNotEmpty()) {
+            editor.putString(CHAVE_ULTIMA_FOTO, ultimaFotoEnviada)
+            editor.putLong(CHAVE_ULTIMA_FOTO_HORA, agora)
+        }
+        if (falhas == 0) {
+            editor.putLong(CHAVE_ULTIMO_SUCESSO, agora)
+        }
+        editor.apply()
         return Resultado(enviadas, puladas, falhas, ultimoErro, continua)
     }
 }

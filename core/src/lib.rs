@@ -229,6 +229,20 @@ impl Client {
         })
     }
 
+    /// Cliente sem login, para uso dentro do próprio servidor,
+    /// onde a API local do ZimaOS responde a pedidos vindos de
+    /// 127.0.0.1 sem token. É o caso do Lume rodando como app no
+    /// ZimaOS. Fora do servidor, use `login`.
+    pub fn sem_login(base: &str) -> Client {
+        Client {
+            base: base.to_string(),
+            token: String::new(),
+            agent: agent(),
+            rotas_painel: Arc::new(Mutex::new(None)),
+            rota_arquivos: Arc::new(Mutex::new(None)),
+        }
+    }
+
     /// Tenta cada candidato em ordem e fica no primeiro que logar.
     pub fn connect(config: &ServerConfig, password: &str) -> Result<Client, String> {
         let candidates = config.candidates();
@@ -410,9 +424,7 @@ impl Client {
     }
 
     pub fn set_app_status(&self, id: &str, action: &str) -> Result<(), String> {
-        if !matches!(action, "start" | "stop" | "restart") {
-            return Err(format!("Ação desconhecida: {action}"));
-        }
+        let corpo = app_status_body(action)?;
         self.agent
             .put(&format!(
                 "{}/v2/app_management/compose/{}/status",
@@ -420,7 +432,7 @@ impl Client {
                 url_escape(id)
             ))
             .set("Authorization", &self.token)
-            .send_json(json!({"status": action}))
+            .send_json(corpo)
             .map_err(http_error)?;
         Ok(())
     }
@@ -1508,6 +1520,17 @@ pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Corpo da API de status de app do ZimaOS: a palavra JSON pura,
+/// por exemplo `"restart"` com aspas. Objeto com campo status
+/// responde 400, provado em 2026-12-31 pelo Lume na API local
+/// direta. Vale para Android e Windows, que usam este núcleo.
+fn app_status_body(action: &str) -> Result<Value, String> {
+    if !matches!(action, "start" | "stop" | "restart") {
+        return Err(format!("Ação desconhecida: {action}"));
+    }
+    Ok(json!(action))
+}
+
 fn err_json(message: &str) -> String {
     json!({"ok": false, "error": message}).to_string()
 }
@@ -1515,6 +1538,17 @@ fn err_json(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corpo_status_app_e_palavra_json_pura() {
+        for acao in ["start", "stop", "restart"] {
+            let corpo = app_status_body(acao).expect("ação válida");
+            assert_eq!(corpo.to_string(), format!("\"{acao}\""));
+            assert!(corpo.is_string());
+        }
+        assert!(app_status_body("status").is_err());
+        assert!(app_status_body("").is_err());
+    }
 
     #[test]
     fn normaliza_enderecos() {

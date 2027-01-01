@@ -120,6 +120,9 @@ class MainActivity : Activity() {
     private var atualizacaoVersao = ""
     private var atualizacaoUrl = ""
     private var baixandoAtualizacao = false
+    private var atualizacaoAguardandoPermissao = false
+    private var telaDesejada = ""
+    private var progressoAtualizacao = -1
 
     private var bloqueado = false
     private var ultimosItensBarra: List<String> = emptyList()
@@ -171,6 +174,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("farol", Context.MODE_PRIVATE)
+        telaDesejada = intent?.getStringExtra("tela") ?: ""
         configurarBordaABorda()
         caminho = prefs.getString(CHAVE_PASTA, "")?.ifEmpty { "/DATA" } ?: "/DATA"
         raizAtual = prefs.getString(CHAVE_RAIZ, "") ?: ""
@@ -327,6 +331,28 @@ class MainActivity : Activity() {
             raiz.addView(palco, LinearLayout.LayoutParams(-1, 0, 1f))
             // Espaço no fim para a barra flutuante não cobrir nada.
             conteudo.setPadding(dp(16), dp(8), dp(16), dp(108))
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val tela = intent.getStringExtra("tela") ?: return
+        if (conectado) abrir(tela) else telaDesejada = tela
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Voltou da tela de permissão de instalar: retoma a
+        // atualização sozinho, sem pedir outro toque e sem
+        // baixar de novo o que já baixou nesta rodada.
+        if (atualizacaoAguardandoPermissao) {
+            atualizacaoAguardandoPermissao = false
+            if (Build.VERSION.SDK_INT < 26 ||
+                packageManager.canRequestPackageInstalls()
+            ) {
+                baixarEInstalarAtualizacao()
+            }
         }
     }
 
@@ -1338,7 +1364,14 @@ class MainActivity : Activity() {
         }
         conectado = true
         demo = exemplo
-        telaPainel()
+        // Atalho do lançador: abre direto na tela pedida.
+        val desejada = telaDesejada
+        telaDesejada = ""
+        if (desejada.isNotEmpty() && desejada != "Painel") {
+            abrir(desejada)
+        } else {
+            telaPainel()
+        }
     }
 
     // Senha guardada: mora no CofreSenha, compartilhado com o
@@ -2962,6 +2995,26 @@ class MainActivity : Activity() {
             ),
             backup
         )
+        val ultimaFoto = prefs.getString(BackupFotos.CHAVE_ULTIMA_FOTO, "") ?: ""
+        val horaUltima = prefs.getLong(BackupFotos.CHAVE_ULTIMA_FOTO_HORA, 0L)
+        if (ultimaFoto.isNotEmpty() && horaUltima > 0L) {
+            val quando = java.text.DateFormat.getDateTimeInstance()
+                .format(java.util.Date(horaUltima))
+            rotuloSuave(
+                getString(R.string.backup_ultima_foto, ultimaFoto, quando),
+                backup
+            )
+        } else {
+            rotuloSuave(getString(R.string.backup_nenhuma_foto), backup)
+        }
+        val ultimoSucesso = prefs.getLong(BackupFotos.CHAVE_ULTIMO_SUCESSO, 0L)
+        val seteDias = 7L * 24 * 60 * 60 * 1000
+        if (prefs.getBoolean(BackupAutomatico.CHAVE_ATIVO, false) &&
+            ultimoSucesso > 0L &&
+            System.currentTimeMillis() - ultimoSucesso > seteDias
+        ) {
+            rotuloSuave(getString(R.string.backup_atrasado), backup)
+        }
 
         val apoio = cartao()
         rotuloForte(getString(R.string.apoie_farol), apoio)
@@ -2977,10 +3030,19 @@ class MainActivity : Activity() {
 
         val sobre = cartao()
         rotuloForte(getString(R.string.sobre), sobre)
+        // Versão de reserva lida do pacote instalado, nunca
+        // fixa no código: número velho aqui já mostrou 0.2.2
+        // num app 2.0.0.
         val versao = try {
-            RustCore.nativeVersion() ?: "0.2.2"
-        } catch (e: UnsatisfiedLinkError) {
-            "0.2.2"
+            packageManager.getPackageInfo(packageName, 0).versionName
+                ?: RustCore.nativeVersion()
+                ?: "?"
+        } catch (e: Exception) {
+            try {
+                RustCore.nativeVersion() ?: "?"
+            } catch (e2: UnsatisfiedLinkError) {
+                "?"
+            }
         }
         rotuloSuave(getString(R.string.sobre_descricao, versao), sobre)
         botaoSecundario(getString(R.string.procurar_atualizacao), sobre) {
@@ -3024,10 +3086,15 @@ class MainActivity : Activity() {
                 sobre
             )
             botaoPrincipal(
-                getString(
-                    if (baixandoAtualizacao) R.string.baixando_atualizacao_botao
-                    else R.string.baixar_instalar
-                ),
+                if (baixandoAtualizacao && progressoAtualizacao in 0..100) {
+                    getString(R.string.baixando_atualizacao_botao) +
+                        " " + progressoAtualizacao + "%"
+                } else {
+                    getString(
+                        if (baixandoAtualizacao) R.string.baixando_atualizacao_botao
+                        else R.string.baixar_instalar
+                    )
+                },
                 sobre
             ) {
                 baixarEInstalarAtualizacao()
@@ -3073,6 +3140,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 26 &&
             !packageManager.canRequestPackageInstalls()
         ) {
+            atualizacaoAguardandoPermissao = true
             mostrarAviso(getString(R.string.falta_permitir_instalar))
             try {
                 startActivity(
@@ -3082,11 +3150,14 @@ class MainActivity : Activity() {
                     )
                 )
             } catch (e: Exception) {
+                atualizacaoAguardandoPermissao = false
                 mostrarAviso(getString(R.string.falta_permitir_instalar_manual))
             }
             return
         }
         baixandoAtualizacao = true
+        progressoAtualizacao = -1
+        progresso.isIndeterminate = true
         progresso.visibility = View.VISIBLE
         mostrarAviso(getString(R.string.baixando_atualizacao))
         telaAjustes()
@@ -3098,13 +3169,42 @@ class MainActivity : Activity() {
                 conexao.setRequestProperty("User-Agent", "farol")
                 conexao.connectTimeout = 30000
                 conexao.readTimeout = 60000
+                val totalEsperado = conexao.contentLengthLong
+                var baixados = 0L
+                var ultimoPct = -1
                 conexao.inputStream.use { entrada ->
                     destino.outputStream().use { saida ->
-                        entrada.copyTo(saida)
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val lidos = entrada.read(buffer)
+                            if (lidos < 0) break
+                            saida.write(buffer, 0, lidos)
+                            baixados += lidos
+                            if (totalEsperado > 0) {
+                                val pct = (baixados * 100 / totalEsperado)
+                                    .toInt().coerceIn(0, 100)
+                                if (pct >= ultimoPct + 5 || pct == 100) {
+                                    ultimoPct = pct
+                                    progressoAtualizacao = pct
+                                    runOnUiThread {
+                                        progresso.isIndeterminate = false
+                                        progresso.max = 100
+                                        progresso.progress = pct
+                                        telaAjustes()
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if (destino.length() == 0L) {
                     throw IllegalStateException(getString(R.string.arquivo_baixado_vazio))
+                }
+                if (totalEsperado > 0 && destino.length() != totalEsperado) {
+                    throw IllegalStateException(
+                        getString(R.string.atualizacao_tamanho_diferente) +
+                            " (" + destino.length() + "/" + totalEsperado + ")"
+                    )
                 }
                 val instalador = packageManager.packageInstaller
                 val parametros = PackageInstaller.SessionParams(
@@ -3139,6 +3239,8 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 baixandoAtualizacao = false
+                progressoAtualizacao = -1
+                progresso.isIndeterminate = true
                 progresso.visibility = View.GONE
                 telaAjustes()
                 mostrarAviso(

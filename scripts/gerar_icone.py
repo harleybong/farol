@@ -188,6 +188,9 @@ def salvar(img, caminho, tamanho):
 def main():
     icone = icone_completo()
     salvar(icone, os.path.join(RAIZ, "assets/icon.png"), 512)
+    # Logo da interface no tamanho exibido (40px, 96 cobre
+    # escala 200%): embutir o de 512 so pesava o executavel.
+    salvar(icone, os.path.join(RAIZ, "assets/logo-ui.png"), 96)
 
     ico = icone.resize((256, 256), Image.LANCZOS)
     ico.save(os.path.join(RAIZ, "assets/icon.ico"),

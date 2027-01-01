@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="painel"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/nav_painel"
+        android:shortcutLongLabel="@string/nav_painel">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="app.farol"
+            android:targetClass="app.farol.MainActivity">
+            <extra android:name="tela" android:value="Painel" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="apps"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/nav_apps"
+        android:shortcutLongLabel="@string/nav_apps">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="app.farol"
+            android:targetClass="app.farol.MainActivity">
+            <extra android:name="tela" android:value="Apps" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="arquivos"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/nav_arquivos"
+        android:shortcutLongLabel="@string/nav_arquivos">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="app.farol"
+            android:targetClass="app.farol.MainActivity">
+            <extra android:name="tela" android:value="Arquivos" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="ajustes"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/nav_ajustes"
+        android:shortcutLongLabel="@string/nav_ajustes">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="app.farol"
+            android:targetClass="app.farol.MainActivity">
+            <extra android:name="tela" android:value="Ajustes" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>

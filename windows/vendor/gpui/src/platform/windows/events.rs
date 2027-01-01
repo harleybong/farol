@@ -839,8 +839,13 @@ impl WindowsWindowInner {
         // display disconnected
         // in this case, the OS will move our window to another monitor, and minimize it.
         // we deminimize the window and query the monitor after moving
+        // Farol patch: only deminimize a window that was visible
+        // or minimized. A window hidden on purpose (tray) must
+        // never resurrect on display change.
         unsafe {
-            let _ = ShowWindow(handle, SW_SHOWNORMAL);
+            if IsWindowVisible(handle).as_bool() && IsIconic(handle).as_bool() {
+                let _ = ShowWindow(handle, SW_SHOWNORMAL);
+            }
         };
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         // all monitors disconnected

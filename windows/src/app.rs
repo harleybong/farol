@@ -399,7 +399,7 @@ impl Farol {
             raizes: Vec::new(),
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
-                include_bytes!("../../assets/icon.png").to_vec(),
+                include_bytes!("../../assets/logo-ui.png").to_vec(),
             )),
             icones: HashMap::new(),
             icones_ordem: VecDeque::new(),
@@ -503,6 +503,12 @@ impl Farol {
         self.escuro = v["escuro"].as_bool().unwrap_or(true);
         self.modo_ui = ModoUi::de_config(v["modo_ui"].as_str());
         self.iniciar_com_windows = v["iniciar_com_windows"].as_bool().unwrap_or(false);
+        // O registro manda no estado inicial: instalador ou
+        // Gerenciador de Tarefas podem ter mudado o Run fora
+        // do app, e a tela não pode nascer mentindo.
+        if let Some(ligado) = autostart_no_registro() {
+            self.iniciar_com_windows = ligado;
+        }
         self.fechar_para_bandeja = v["fechar_para_bandeja"].as_bool().unwrap_or(true);
         self.reconectar = v["reconectar"].as_bool().unwrap_or(true);
         self.lembrar_senha = v["lembrar_senha"].as_bool().unwrap_or(true);
@@ -1381,12 +1387,14 @@ impl Farol {
             // Cliente exatamente no tamanho do layout, sem
             // corte na direita nem faixa transparente, e
             // nenhuma janela auxiliar visível no começo.
-            // Só nos primeiros pulsos e quando visível: a
-            // conferência de tamanho a cada pulso para sempre
-            // era trabalho repetido sem mudança possível, a
-            // janela não redimensiona pela mão da pessoa.
+            // O tamanho confere em todo pulso visível: troca
+            // de monitor ou de escala muda o retângulo a
+            // qualquer hora, não só no começo. A função sai
+            // cedo quando já está no alvo, então o custo é
+            // ler dois retângulos. Auxiliares só no começo,
+            // para nunca esconder o menu da bandeja.
+            corrigir_tamanho_cliente(hwnd_atual);
             if self.pulsos <= 100 {
-                corrigir_tamanho_cliente(hwnd_atual);
                 esconder_auxiliares(hwnd_atual);
             }
             // Janela escondida nunca ressuscita com mudança
@@ -1480,18 +1488,64 @@ fn abrir_url(url: &str) {
 // NSIS que pergunta o escopo na instalação nova e obedece a
 // flag na atualização, sem trocar de escopo em silêncio nem
 // duplicar instalação.
-fn flag_escopo_instalacao() -> &'static str {
+fn ler_valor_registro(chave: &str, valor: &str) -> Option<String> {
+    let saida = std::process::Command::new("reg")
+        .args(["query", chave, "/v", valor])
+        .output()
+        .ok()?;
+    if !saida.status.success() {
+        return None;
+    }
+    let texto = String::from_utf8_lossy(&saida.stdout);
+    for linha in texto.lines() {
+        let linha = linha.trim();
+        if let Some(resto) = linha.strip_prefix(valor) {
+            let resto = resto.trim();
+            // Formato: Nome    REG_SZ    valor
+            if let Some(pos) = resto.find("REG_") {
+                let depois = &resto[pos..];
+                if let Some(espaco) = depois.find(char::is_whitespace) {
+                    let v = depois[espaco..].trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Escopo pela fonte oficial: o registro de desinstalação.
+/// HKLM com InstallLocation contendo este executável é todos
+/// os usuários; HKCU é só o atual. Sem registro, vale a
+/// heurística da pasta, como reserva.
+fn escopo_todos_usuarios() -> bool {
     let exe = std::env::current_exe().unwrap_or_default();
     let caminho = exe.to_string_lossy().to_ascii_lowercase();
+    let chave = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Farol";
+    if let Some(local) = ler_valor_registro(&format!("HKLM\\{chave}"), "InstallLocation") {
+        let local = local.trim_end_matches('\\').to_ascii_lowercase();
+        // Fronteira de pasta: Farol2 não casa com Farol.
+        if !local.is_empty() && (caminho == local || caminho.starts_with(&format!("{local}\\"))) {
+            return true;
+        }
+    }
+    if ler_valor_registro(&format!("HKCU\\{chave}"), "InstallLocation").is_some() {
+        return false;
+    }
     let program_files = std::env::var_os("ProgramFiles")
         .map(|v| v.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let program_files_x86 = std::env::var_os("ProgramFiles(x86)")
         .map(|v| v.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if (!program_files.is_empty() && caminho.starts_with(&program_files))
+    (!program_files.is_empty() && caminho.starts_with(&program_files))
         || (!program_files_x86.is_empty() && caminho.starts_with(&program_files_x86))
-    {
+}
+
+fn flag_escopo_instalacao() -> &'static str {
+    if escopo_todos_usuarios() {
         "/ALLUSERS"
     } else {
         "/CURRENTUSER"
@@ -1887,39 +1941,66 @@ fn executar_smb(
     }
 }
 
-fn definir_autostart(ligar: bool) -> bool {
-    if ligar {
-        if let Ok(exe) = std::env::current_exe() {
-            let valor = format!("\"{}\" --minimized", exe.display());
-            return std::process::Command::new("reg")
-                .args([
-                    "add",
-                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                    "/v",
-                    "Farol",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &valor,
-                    "/f",
-                ])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-        }
-        false
+fn autostart_no_registro() -> Option<bool> {
+    let hive = if escopo_todos_usuarios() {
+        "HKLM"
     } else {
-        std::process::Command::new("reg")
+        "HKCU"
+    };
+    let chave_run = format!("{hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let valor = ler_valor_registro(&chave_run, "Farol").unwrap_or_default();
+    let exe = std::env::current_exe().ok()?;
+    let esperado = format!("\"{}\" --minimized", exe.display());
+    Some(valor.eq_ignore_ascii_case(&esperado))
+}
+
+fn definir_autostart(ligar: bool) -> bool {
+    // Uma fonte só por escopo: o hive do registro de
+    // desinstalação manda. Instalação para todos grava em
+    // HKLM, só atual em HKCU, igual ao instalador. Gravar e
+    // ler de volta; sem leitura confirmando, devolve falso e
+    // o interruptor volta ao estado anterior.
+    let hive = if escopo_todos_usuarios() {
+        "HKLM"
+    } else {
+        "HKCU"
+    };
+    let chave_run = format!("{hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    if ligar {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let valor = format!("\"{}\" --minimized", exe.display());
+        let gravou = std::process::Command::new("reg")
+            .args([
+                "add", &chave_run, "/v", "Farol", "/t", "REG_SZ", "/d", &valor, "/f",
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !gravou {
+            return false;
+        }
+        // Estado desativado do Gerenciador de Tarefas fica em
+        // StartupApproved e vence o Run: limpar ao ligar,
+        // senão o interruptor diz ligado e o Windows não abre.
+        let _ = std::process::Command::new("reg")
             .args([
                 "delete",
-                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
                 "/v",
                 "Farol",
                 "/f",
             ])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .output();
+        ler_valor_registro(&chave_run, "Farol").as_deref() == Some(valor.as_str())
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", &chave_run, "/v", "Farol", "/f"])
+            .output();
+        // Desligado de verdade: sem valor no Run do escopo.
+        // Valor ausente já conta como desligado.
+        ler_valor_registro(&chave_run, "Farol").is_none()
     }
 }
 
@@ -2427,7 +2508,11 @@ impl Farol {
         conteudo: Div,
     ) -> AnyElement {
         if !self.animar {
-            return conteudo.w_full().min_w_0().into_any_element();
+            return conteudo
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .into_any_element();
         }
         let id = ElementId::NamedInteger(nome.into(), self.tela.indice() * 1_000 + indice);
         // Id estável por tela e só opacidade: selecionar aba não
@@ -2435,6 +2520,7 @@ impl Farol {
         conteudo
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .with_animation(
                 id,
                 Animation::new(Duration::from_millis(duracao_ms.min(380)))
@@ -2606,9 +2692,14 @@ impl Farol {
         // Sólido: degradê azul noite. Vidro: translúcido com
         // borda luminosa e linha de brilho no topo, sobre o
         // fundo desfocado âmbar e azul do render.
+        // flex_shrink_0: sem isso o padrao do GPUI (shrink 1)
+        // espreme o cartao quando a tela passa da altura da
+        // rolagem e os filhos vazam sobre os vizinhos, como
+        // nas opcoes avancadas do SMB em Arquivos.
         let base = div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .overflow_hidden()
             .rounded(px(16.0))
             .shadow_lg()
@@ -2650,6 +2741,7 @@ impl Farol {
         div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .whitespace_normal()
             .text_size(px(tamanho))
             .text_color(rgb(tema.suave))
@@ -2662,6 +2754,7 @@ impl Farol {
         div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .whitespace_normal()
             .text_size(px(tamanho))
             .font_weight(FontWeight::BOLD)
@@ -2753,11 +2846,16 @@ impl Farol {
         div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(5.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .whitespace_normal()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(tema.suave))
@@ -2768,6 +2866,7 @@ impl Farol {
                     .id(SharedString::from(format!("campo-{campo:?}")))
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .overflow_hidden()
                     .rounded(px(12.0))
                     .border_1()
@@ -2838,6 +2937,8 @@ impl Farol {
         div()
             .id(SharedString::from(format!("interruptor-{nome}")))
             .w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
@@ -2849,6 +2950,9 @@ impl Farol {
             .on_click(cx.listener(move |this, _, _, cx| this.executar(acao.clone(), cx)))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_normal()
                     .text_size(px(14.0))
                     .text_color(rgb(tema.texto))
                     .child(rotulo),

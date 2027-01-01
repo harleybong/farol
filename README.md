@@ -19,7 +19,7 @@ primeiro e caindo para o Tailscale sozinho. O RemoteID do app oficial
 - Windows: interface em Rust com GPUI, animações completas e sem
   janela de console.
 
-## O que já faz, versão 2.0.0
+## O que já faz, versão 2.1.0
 
 - Conectar, painel com CPU, memória, temperatura e rede, apps com
   ligar, desligar, reiniciar e logs, arquivos com listar, baixar e
@@ -45,6 +45,10 @@ primeiro e caindo para o Tailscale sozinho. O RemoteID do app oficial
   tema escuro, desbloqueio por digital opcional e backup de fotos
   manual e automático para a pasta BackupFotos no servidor.
 - Modo com dados de exemplo para ver as telas sem servidor.
+- Atalhos do lançador no Android para Painel, Apps, Arquivos e
+  Ajustes, última foto do backup mostrada nos Ajustes com aviso de
+  atraso, e atualização do Android com progresso, tamanho conferido
+  e retomada ao voltar da permissão de instalar.
 
 Testado em aparelho real contra um servidor ZimaOS de verdade, por
 rede local e pelo Tailscale. A atualização pelo GitHub já funciona a

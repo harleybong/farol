@@ -226,4 +226,8 @@
     <string name="nenhum_app_rodando">Ninguna app en ejecución ahora.</string>
     <string name="fechar">Cerrar</string>
     <string name="temperatura_curta">Temp.</string>
+    <string name="backup_ultima_foto">Última foto enviada: %1$s, el %2$s.</string>
+    <string name="backup_nenhuma_foto">Ninguna foto enviada aún en este aparato.</string>
+    <string name="backup_atrasado">Aviso: la última copia con éxito fue hace más de 7 días. Revisa la conexión y la contraseña guardada.</string>
+    <string name="atualizacao_tamanho_diferente">La descarga de la actualización tiene un tamaño distinto del esperado, inténtalo de nuevo.</string>
 </resources>

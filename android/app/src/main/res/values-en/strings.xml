@@ -226,4 +226,8 @@
     <string name="nenhum_app_rodando">No apps running right now.</string>
     <string name="fechar">Close</string>
     <string name="temperatura_curta">Temp.</string>
+    <string name="backup_ultima_foto">Last photo sent: %1$s, on %2$s.</string>
+    <string name="backup_nenhuma_foto">No photo sent yet on this device.</string>
+    <string name="backup_atrasado">Warning: the last successful backup was more than 7 days ago. Check the connection and the saved password.</string>
+    <string name="atualizacao_tamanho_diferente">The update download size differs from expected, please try again.</string>
 </resources>
